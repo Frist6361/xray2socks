@@ -1,0 +1,75 @@
+"""Smoke tests for the CLI parser and helpers."""
+
+from __future__ import annotations
+
+import pytest
+
+from xray2socks import __version__, cli
+from xray2socks.errors import Xray2SocksError
+
+
+def test_up_defaults():
+    parser = cli.build_parser()
+    args = parser.parse_args(["up", "https://example.com/sub"])
+
+    assert args.handler is cli.cmd_up
+    assert args.url == "https://example.com/sub"
+    assert args.auto_port == 1080
+    assert args.port_base == 1081
+    assert args.strategy == "leastLoad"
+    assert args.no_auto is False
+
+
+def test_home_is_accepted_before_and_after_subcommand():
+    parser = cli.build_parser()
+
+    assert parser.parse_args(["--home", "/tmp/a", "list"]).home == "/tmp/a"
+    assert parser.parse_args(["list", "--home", "/tmp/b"]).home == "/tmp/b"
+
+
+def test_global_quiet_after_subcommand():
+    parser = cli.build_parser()
+    args = parser.parse_args(["up", "-q"])
+
+    assert args.quiet is True
+
+
+def test_aliases_resolve_to_handlers():
+    parser = cli.build_parser()
+
+    assert parser.parse_args(["start"]).handler is cli.cmd_up
+    assert parser.parse_args(["stop"]).handler is cli.cmd_down
+    assert parser.parse_args(["ls"]).handler is cli.cmd_list
+    assert parser.parse_args(["check"]).handler is cli.cmd_test
+
+
+def test_default_home_from_environment(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("XRAY2SOCKS_HOME", "/custom/home")
+    assert cli.default_home() == Path("/custom/home")
+
+
+def test_parse_auth():
+    assert cli._parse_auth("user:secret") == ("user", "secret")
+    assert cli._parse_auth(None) == (None, None)
+
+    with pytest.raises(Xray2SocksError):
+        cli._parse_auth("without-password")
+
+
+def test_allow_lan_switches_listen_address():
+    parser = cli.build_parser()
+
+    lan = parser.parse_args(["up", "--allow-lan"])
+    assert cli._resolve_listen(lan) == "0.0.0.0"
+
+    local = parser.parse_args(["up"])
+    assert cli._resolve_listen(local) == "127.0.0.1"
+
+    explicit = parser.parse_args(["up", "--listen", "192.0.2.5", "--allow-lan"])
+    assert cli._resolve_listen(explicit) == "192.0.2.5"
+
+
+def test_version_string_is_exposed():
+    assert __version__.count(".") == 2

@@ -1,0 +1,353 @@
+"""Speak SOCKS5 by hand, so the tool can verify proxies without extra binaries."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import ipaddress
+import json
+import re
+import socket
+import ssl
+import struct
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+from . import __version__
+from .errors import ProbeError
+
+USER_AGENT = f"xray2socks/{__version__}"
+
+#: Endpoints used to learn the exit address, tried in order. The second one is
+#: deliberately IPv4-only: many servers have no working IPv6 route, and a failed
+#: AAAA attempt would otherwise burn the whole probe timeout.
+IP_ENDPOINTS: Tuple[Tuple[str, str], ...] = (
+    ("api.ipify.org", "/"),
+    ("ipv4.icanhazip.com", "/"),
+    ("ifconfig.me", "/ip"),
+)
+
+_IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+_IPV6 = re.compile(r"\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b")
+
+
+# -------------------------------------------------------------------- SOCKS5
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    buffer = b""
+    while len(buffer) < size:
+        chunk = sock.recv(size - len(buffer))
+        if not chunk:
+            raise ProbeError("SOCKS5-сервер закрыл соединение")
+        buffer += chunk
+    return buffer
+
+
+def socks5_connect(
+    proxy_host: str,
+    proxy_port: int,
+    dest_host: str,
+    dest_port: int,
+    timeout: float = 10.0,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+) -> socket.socket:
+    """Open a tunnel through a SOCKS5 proxy with the domain left for remote DNS."""
+    try:
+        sock = socket.create_connection((proxy_host, int(proxy_port)), timeout=timeout)
+    except OSError as exc:
+        raise ProbeError(f"{proxy_host}:{proxy_port} недоступен: {exc}") from exc
+
+    try:
+        methods = b"\x00" if not username else b"\x00\x02"
+        sock.sendall(b"\x05" + bytes([len(methods)]) + methods)
+        version, method = _recv_exact(sock, 2)
+        if version != 5:
+            raise ProbeError("сервер не является SOCKS5-прокси")
+
+        if method == 0x02:
+            if not username:
+                raise ProbeError("прокси требует логин и пароль")
+            user = username.encode("utf-8")
+            secret = (password or "").encode("utf-8")
+            sock.sendall(b"\x01" + bytes([len(user)]) + user + bytes([len(secret)]) + secret)
+            _, status = _recv_exact(sock, 2)
+            if status != 0:
+                raise ProbeError("SOCKS5: неверный логин или пароль")
+        elif method != 0x00:
+            raise ProbeError("SOCKS5: нет подходящего метода аутентификации")
+
+        host_bytes = dest_host.encode("idna") if not _is_ip(dest_host) else dest_host.encode("ascii")
+        atyp = 0x01 if _is_ipv4(dest_host) else 0x04 if _is_ipv6(dest_host) else 0x03
+        if atyp == 0x03:
+            request = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes
+        else:
+            request = b"\x05\x01\x00" + bytes([atyp]) + host_bytes
+        request += struct.pack(">H", int(dest_port))
+        sock.sendall(request)
+
+        _, reply, _, address_type = _recv_exact(sock, 4)
+        if reply != 0x00:
+            raise ProbeError(f"SOCKS5: запрос отклонён (код {reply})")
+
+        if address_type == 0x01:
+            _recv_exact(sock, 4)
+        elif address_type == 0x04:
+            _recv_exact(sock, 16)
+        elif address_type == 0x03:
+            length = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, length)
+        _recv_exact(sock, 2)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _is_ip(value: str) -> bool:
+    return _is_ipv4(value) or _is_ipv6(value)
+
+
+def _is_ipv4(value: str) -> bool:
+    try:
+        return ipaddress.ip_address(value).version == 4
+    except ValueError:
+        return False
+
+
+def _is_ipv6(value: str) -> bool:
+    try:
+        return ipaddress.ip_address(value).version == 6
+    except ValueError:
+        return False
+
+
+# ------------------------------------------------------------------- HTTP(S)
+class _SocksHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, proxy, host, port=80, timeout=10, auth=(None, None)):
+        super().__init__(host, port, timeout=timeout)
+        self._proxy = proxy
+        self._auth = auth
+
+    def connect(self) -> None:
+        self.sock = socks5_connect(
+            self._proxy[0],
+            self._proxy[1],
+            self.host,
+            self.port,
+            timeout=self.timeout or 10,
+            username=self._auth[0],
+            password=self._auth[1],
+        )
+
+
+class _SocksHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, proxy, host, port=443, timeout=10, auth=(None, None), context=None):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._proxy = proxy
+        self._auth = auth
+
+    def connect(self) -> None:
+        raw = socks5_connect(
+            self._proxy[0],
+            self._proxy[1],
+            self.host,
+            self.port,
+            timeout=self.timeout or 10,
+            username=self._auth[0],
+            password=self._auth[1],
+        )
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+def http_get(
+    proxy_port: int,
+    host: str,
+    path: str = "/",
+    timeout: float = 10.0,
+    proxy_host: str = "127.0.0.1",
+    tls: bool = True,
+    auth: Tuple[Optional[str], Optional[str]] = (None, None),
+) -> Tuple[int, bytes]:
+    """Perform a GET request through the local SOCKS5 proxy."""
+    connection = None
+    try:
+        if tls:
+            context = ssl.create_default_context()
+            connection = _SocksHTTPSConnection(
+                (proxy_host, proxy_port), host, 443, timeout=timeout, auth=auth, context=context
+            )
+        else:
+            connection = _SocksHTTPConnection((proxy_host, proxy_port), host, 80, timeout=timeout, auth=auth)
+        connection.request(
+            "GET",
+            path or "/",
+            headers={
+                "Host": host,
+                "User-Agent": USER_AGENT,
+                "Accept": "*/*",
+                "Connection": "close",
+            },
+        )
+        response = connection.getresponse()
+        return response.status, response.read()
+    except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+        raise ProbeError(str(exc)) from exc
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+# -------------------------------------------------------------------- probing
+@dataclass
+class ProbeResult:
+    """Outcome of a single SOCKS5 port check."""
+
+    port: int = 0
+    ok: bool = False
+    ip: str = ""
+    country: str = ""
+    city: str = ""
+    isp: str = ""
+    latency_ms: int = 0
+    error: str = ""
+
+    @property
+    def location(self) -> str:
+        bits = [bit for bit in (self.country, self.city) if bit]
+        return " / ".join(bits) if bits else "—"
+
+
+def egress_ip(
+    port: int,
+    timeout: float = 12.0,
+    proxy_host: str = "127.0.0.1",
+    auth=(None, None),
+) -> Tuple[str, int]:
+    """Return ``(public_ip, milliseconds)`` for traffic exiting through ``port``.
+
+    ``timeout`` bounds the whole lookup, so a dead node cannot stall the CLI for
+    three endpoints in a row.
+    """
+    errors: List[str] = []
+    deadline = time.monotonic() + timeout
+    for host, path in IP_ENDPOINTS:
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            errors.append("истёк общий таймаут проверки")
+            break
+        attempt_timeout = min(remaining, 6.0)
+        started = time.monotonic()
+        try:
+            status, body = http_get(
+                port,
+                host,
+                path,
+                timeout=attempt_timeout,
+                proxy_host=proxy_host,
+                auth=auth,
+            )
+        except ProbeError as exc:
+            errors.append(f"{host}: {exc}")
+            continue
+        elapsed = int((time.monotonic() - started) * 1000)
+        if status != 200:
+            errors.append(f"{host}: HTTP {status}")
+            continue
+        text = body.decode("utf-8", "replace").strip()
+        match = _IPV4.search(text) or _IPV6.search(text)
+        if match:
+            return match.group(0), elapsed
+        errors.append(f"{host}: не удалось найти IP в ответе")
+    raise ProbeError("; ".join(errors) or "нет ответа")
+
+
+
+def geo(ip: str, timeout: float = 8.0) -> dict:
+    """Best-effort geolocation of an IP (no API key required)."""
+    endpoints = (
+        f"https://ipwho.is/{ip}",
+        f"http://ip-api.com/json/{ip}?fields=status,country,countryCode,city,isp",
+    )
+    for url in endpoints:
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = json.loads(response.read().decode("utf-8", "replace"))
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("success") is False or data.get("status") == "fail":
+            continue
+        connection = data.get("connection") if isinstance(data.get("connection"), dict) else {}
+        result = {
+            "country": str(data.get("country") or ""),
+            "city": str(data.get("city") or ""),
+            "country_code": str(data.get("country_code") or data.get("countryCode") or ""),
+            "isp": str(connection.get("isp") or data.get("isp") or ""),
+        }
+        if result["country"] or result["city"]:
+            return result
+    return {}
+
+
+def measure(
+    port: int,
+    timeout: float = 12.0,
+    proxy_host: str = "127.0.0.1",
+    auth=(None, None),
+    with_geo: bool = True,
+) -> ProbeResult:
+    """Check one SOCKS5 port end to end."""
+    started = time.monotonic()
+    try:
+        ip, latency = egress_ip(port, timeout=timeout, proxy_host=proxy_host, auth=auth)
+    except ProbeError as exc:
+        return ProbeResult(port=port, ok=False, error=str(exc), latency_ms=int((time.monotonic() - started) * 1000))
+
+    result = ProbeResult(port=port, ok=True, ip=ip, latency_ms=latency)
+    if with_geo:
+        details = geo(ip)
+        result.country = details.get("country", "")
+        result.city = details.get("city", "")
+        result.isp = details.get("isp", "")
+    return result
+
+
+def measure_many(ports, workers: int = 8, **kwargs) -> List[ProbeResult]:
+    """Probe several ports concurrently, keeping the requested order."""
+    ordered = [int(port) for port in ports]
+    if len(ordered) <= 1:
+        return [measure(port, **kwargs) for port in ordered]
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
+        return list(pool.map(lambda port: measure(port, **kwargs), ordered))
+
+
+def wait_ports(ports, host: str = "127.0.0.1", timeout: float = 20.0) -> bool:
+    """Block until every port accepts TCP connections."""
+    deadline = time.monotonic() + timeout
+    pending = [int(port) for port in ports]
+    while pending and time.monotonic() < deadline:
+        pending = [port for port in pending if not _port_open(host, port)]
+        if pending:
+            time.sleep(0.15)
+    return not pending
+
+
+def _port_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def basic_auth_header(username: str, password: str) -> str:  # pragma: no cover - helper for snippets
+    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    return f"Basic {token}"
