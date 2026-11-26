@@ -1,6 +1,6 @@
 # xray2socks
 
-[![CI](https://github.com/your-name/xray2socks/actions/workflows/ci.yml/badge.svg)](https://github.com/your-name/xray2socks/actions/workflows/ci.yml)
+[![CI](https://github.com/Frist6361/xray2socks/actions/workflows/ci.yml/badge.svg)](https://github.com/Frist6361/xray2socks/actions/workflows/ci.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -55,7 +55,7 @@ xray2socks up
 Из репозитория:
 
 ```bash
-git clone https://github.com/your-name/xray2socks.git
+git clone https://github.com/Frist6361/xray2socks.git
 cd xray2socks
 pip install .
 ```
@@ -63,7 +63,7 @@ pip install .
 Или напрямую из GitHub:
 
 ```bash
-pip install git+https://github.com/your-name/xray2socks.git
+pip install git+https://github.com/Frist6361/xray2socks.git
 ```
 
 Без установки, из каталога репозитория:
@@ -446,7 +446,7 @@ core/             # скачанный Xray-core
 ## Разработка
 
 ```bash
-git clone https://github.com/your-name/xray2socks.git
+git clone https://github.com/Frist6361/xray2socks.git
 cd xray2socks
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate

@@ -35,10 +35,10 @@ dev = ["pytest>=8", "ruff>=0.6"]
 xray2socks = "xray2socks.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/your-name/xray2socks"
-Repository = "https://github.com/your-name/xray2socks"
-Issues = "https://github.com/your-name/xray2socks/issues"
-Changelog = "https://github.com/your-name/xray2socks/releases"
+Homepage = "https://github.com/Frist6361/xray2socks"
+Repository = "https://github.com/Frist6361/xray2socks"
+Issues = "https://github.com/Frist6361/xray2socks/issues"
+Changelog = "https://github.com/Frist6361/xray2socks/releases"
 
 [tool.hatch.build.targets.wheel]
 packages = ["xray2socks"]
