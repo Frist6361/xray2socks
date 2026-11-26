@@ -16,7 +16,7 @@ import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from . import subscription
@@ -267,7 +267,18 @@ def _default_name(kind: str, location: str, nodes: List[Node]) -> str:
     return "Прямая ссылка"
 
 
-def add_source(home: Path, location: str, name: str = "") -> Tuple[Source, bool]:
+def _fetch_with_options(location: str, options: Optional[subscription.FetchOptions]) -> str:
+    if options is None:
+        return subscription.fetch(location)
+    return subscription.fetch(location, options=options)
+
+
+def add_source(
+    home: Path,
+    location: str,
+    name: str = "",
+    fetch_options: Optional[subscription.FetchOptions] = None,
+) -> Tuple[Source, bool]:
     """Validate and save a source. Returns ``(source, created)``.
 
     Adding the same URL/path/link twice is idempotent; an optional new name is
@@ -285,7 +296,7 @@ def add_source(home: Path, location: str, name: str = "") -> Tuple[Source, bool]
                 save_sources(home, existing)
             return source, False
 
-    body = subscription.fetch(normalized)
+    body = _fetch_with_options(normalized, fetch_options)
     nodes, _ = subscription.parse_links(body)
 
     source = Source(
@@ -340,8 +351,8 @@ def clear_sources(home: Path) -> int:
 
 
 # ---------------------------------------------------------------------- loading
-def _fetch_and_cache(home: Path, source: Source) -> str:
-    body = subscription.fetch(source.location)
+def _fetch_and_cache(home: Path, source: Source, options: Optional[subscription.FetchOptions]) -> str:
+    body = _fetch_with_options(source.location, options)
     # Validate before replacing a known-good cache with a broken server reply.
     subscription.parse_links(body)
     _write_cache(home, source, body)
@@ -349,7 +360,11 @@ def _fetch_and_cache(home: Path, source: Source) -> str:
     return body
 
 
-def load_collection(home: Path, refresh: bool = False) -> Collection:
+def load_collection(
+    home: Path,
+    refresh: bool = False,
+    fetch_options: Optional[subscription.FetchOptions] = None,
+) -> Collection:
     """Load every saved source and merge its unique nodes.
 
     ``refresh=False`` uses cached URL subscriptions (and fetches only missing
@@ -383,7 +398,7 @@ def load_collection(home: Path, refresh: bool = False) -> Collection:
             should_fetch = source.kind == KIND_FILE or refresh or not cached
             if should_fetch:
                 try:
-                    body = _fetch_and_cache(home, source)
+                    body = _fetch_and_cache(home, source, fetch_options)
                     report.status = "файл" if source.kind == KIND_FILE else "обновлена"
                 except SubscriptionError as exc:
                     report.error = str(exc)

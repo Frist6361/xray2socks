@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 — 2026-11-26
+
+### Добавлено
+
+- `--warp-native` для account-free [distillium/warp-native](https://github.com/distillium/warp-native) на Debian/Ubuntu: узлы через `interface=warp` и `mark=51888` с fail-closed kill-switch.
+- `warp --native` для проверки выходного IP через WireGuard-интерфейс.
+- `warp --install`: установка pinned warp-native 3.0 с обязательной проверкой SHA-256 перед запуском.
+- Загрузка подписки через `curl --interface warp` с выбранным User-Agent.
+- `--warp`: загрузка подписки через WARP SOCKS5 и цепочка `WARP → VLESS/VMess/Trojan` через `streamSettings.sockopt.dialerProxy`.
+- Команда `warp` для проверки endpoint, выходного IP, геолокации и задержки.
+- Поддержка `--warp-host`/`--warp-port` для официального Cloudflare One Client или другого SOCKS5 WARP.
+- `--user-agent happ|incy|koalaclash|xray2socks` для прямых и WARP-запросов подписки; по умолчанию `happ`.
+- HTTP(S) fetch через SOCKS5: редиректы, gzip, нестандартные порты и удалённый DNS.
+- `--public` и `--public-host` для публичного VDS-режима на `0.0.0.0` с обязательной авторизацией и подсказками клиентам/firewall.
+- `XRAY2SOCKS_AUTH` теперь работает и для `up`, не только для `test`.
+- Тесты WARP-цепочки, загрузки через WARP, User-Agent и публичного режима.
+
+### Исправлено
+
+- Геозапросы при проверке выполняются через проверяемый прокси, а не напрямую с реального IP.
+- Malformed `Location` в WARP-редиректе превращается в `SubscriptionError` и позволяет использовать кэш.
+- SOCKS5 HTTP helper поддерживает кастомный destination port и возвращает заголовки ответа.
+
 ## 0.2.0 — 2026-11-26
 
 ### Добавлено

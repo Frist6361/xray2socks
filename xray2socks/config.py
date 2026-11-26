@@ -35,6 +35,18 @@ class Options:
     log_level: str = "warning"
     access_log: bool = False
     log_dir: Optional[Path] = None
+    warp_host: Optional[str] = None
+    warp_port: int = 40000
+    warp_interface: Optional[str] = None
+    warp_mark: int = 51888
+
+    @property
+    def warp_enabled(self) -> bool:
+        return bool(self.warp_host)
+
+    @property
+    def warp_native_enabled(self) -> bool:
+        return bool(self.warp_interface)
 
     def validate(self, node_count: int) -> None:
         for name, port in (("auto-port", self.auto_port), ("port-base", self.port_base)):
@@ -50,6 +62,12 @@ class Options:
             raise NodeError(f"неизвестный уровень логирования: {self.log_level}")
         if self.username and not self.password:
             raise NodeError("для SOCKS5-авторизации нужны и логин, и пароль")
+        if self.warp_enabled and not 1 <= int(self.warp_port) <= 65535:
+            raise NodeError(f"порт WARP вне диапазона 1..65535: {self.warp_port}")
+        if self.warp_enabled and self.warp_native_enabled:
+            raise NodeError("WARP SOCKS5 и warp-native нельзя включать одновременно")
+        if self.warp_native_enabled and not 0 <= int(self.warp_mark) <= 0xFFFFFFFF:
+            raise NodeError(f"некорректная метка WARP: {self.warp_mark}")
 
 
 @dataclass
@@ -191,12 +209,42 @@ def build(nodes: Sequence[Node], options: Options) -> Rendered:
         inbounds.append(_socks_inbound(endpoint.inbound, endpoint.port, options))
         if endpoint.role == "node" and endpoint.node is not None:
             tag = endpoint.outbound or f"node-{len(outbounds) + 1}"
-            outbounds.append(endpoint.node.outbound(tag))
+            outbound = endpoint.node.outbound(tag)
+            if options.warp_enabled:
+                # Xray >= 26: outbound.proxySettings was removed. dialerProxy
+                # opens the TCP connection through WARP, then VLESS/Reality/TLS
+                # is established on top of that tunnel.
+                sockopt = outbound.setdefault("streamSettings", {}).setdefault("sockopt", {})
+                sockopt["dialerProxy"] = "warp"
+            elif options.warp_native_enabled:
+                # distillium/warp-native: direct WireGuard interface + its
+                # fail-closed nftables kill-switch for packets marked 51888.
+                sockopt = outbound.setdefault("streamSettings", {}).setdefault("sockopt", {})
+                sockopt["interface"] = options.warp_interface
+                sockopt["mark"] = int(options.warp_mark)
+            outbounds.append(outbound)
             node_tags.append(tag)
             rules.append({"type": "field", "inboundTag": [endpoint.inbound], "outboundTag": tag})
 
     routing: Dict[str, Any] = {"domainStrategy": "AsIs", "rules": rules}
     balancers: List[Dict[str, Any]] = []
+
+    if options.warp_enabled:
+        outbounds.insert(
+            0,
+            {
+                "tag": "warp",
+                "protocol": "socks",
+                "settings": {
+                    "servers": [
+                        {
+                            "address": options.warp_host,
+                            "port": int(options.warp_port),
+                        }
+                    ]
+                },
+            },
+        )
 
     if auto_enabled:
         auto = next(endpoint for endpoint in endpoints if endpoint.role == "auto")

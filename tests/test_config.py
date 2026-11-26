@@ -144,6 +144,46 @@ def test_dumps_is_valid_json(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8"))["inbounds"][0]["port"] == 1080
 
 
+def test_warp_chain_uses_modern_dialer_proxy():
+    rendered = config.build(NODES, config.Options(warp_host="127.0.0.1", warp_port=40000))
+    outbounds = rendered.config["outbounds"]
+
+    assert outbounds[0] == {
+        "tag": "warp",
+        "protocol": "socks",
+        "settings": {"servers": [{"address": "127.0.0.1", "port": 40000}]},
+    }
+    for outbound in outbounds[1:]:
+        assert outbound["streamSettings"]["sockopt"]["dialerProxy"] == "warp"
+        assert "proxySettings" not in outbound
+
+    selector = rendered.config["routing"]["balancers"][0]["selector"]
+    assert "warp" not in selector
+    assert len(selector) == len(NODES)
+
+
+def test_warp_native_binds_nodes_to_interface_and_mark():
+    rendered = config.build(NODES, config.Options(warp_interface="warp", warp_mark=51888))
+    outbounds = rendered.config["outbounds"]
+
+    assert all(outbound["tag"] != "warp" for outbound in outbounds)
+    for outbound in outbounds:
+        sockopt = outbound["streamSettings"]["sockopt"]
+        assert sockopt["interface"] == "warp"
+        assert sockopt["mark"] == 51888
+        assert "dialerProxy" not in sockopt
+
+
+def test_warp_modes_are_mutually_exclusive():
+    with pytest.raises(NodeError):
+        config.build(NODES, config.Options(warp_host="127.0.0.1", warp_interface="warp"))
+
+
+def test_warp_port_is_validated():
+    with pytest.raises(NodeError):
+        config.build(NODES, config.Options(warp_host="127.0.0.1", warp_port=70000))
+
+
 def test_dash_removes_empty_values():
     node = Node(scheme="vless", address="203.0.113.10", port=443, uuid="u", security="none")
     stream = node.outbound("t")["streamSettings"]

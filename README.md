@@ -28,6 +28,10 @@ xray2socks up
 - **Порт на каждый узел** — страна/сервер переключается простой сменой порта в приложении.
 - **Дедупликация**: одинаковые узлы из разных подписок не занимают лишние порты, но остаются доступны через фильтр каждого источника (`+N` у имени означает общий узел).
 - **Порт `auto`** — стратегия `leastLoad` или `random`, фоновая проверка узлов через Xray Observatory.
+- **WARP-first цепочка**: `--warp` направляет загрузку подписки и подключение к каждому узлу через SOCKS5 WARP, а уже затем через VLESS/VMess/Trojan.
+- **Account-free warp-native**: на Debian/Ubuntu `--warp-native` использует [distillium/warp-native](https://github.com/distillium/warp-native), WireGuard-интерфейс и его fail-closed kill-switch без Cloudflare-аккаунта.
+- **VDS-режим**: `--public` слушает `0.0.0.0`, требует авторизацию и печатает внешний адрес для клиентов.
+- **User-Agent подписки**: `happ` (по умолчанию), `incy`, `koalaclash` или `xray2socks`.
 - UDP-over-SOCKS5, авторизация логином/паролем, доступ из LAN и sniffing — опционально.
 
 ### Надёжность
@@ -89,7 +93,7 @@ xray2socks down         # остановить
 Пример вывода:
 
 ```
-  ◆ xray2socks 0.2.0
+  ◆ xray2socks 0.3.0
     подписка → локальные SOCKS5-прокси
   ──────────────────────────────────────────────────────
 
@@ -167,6 +171,127 @@ xray2socks up                    # применить изменения к пр
 утилита использует его и покажет предупреждение `устаревший кэш`; если кэша нет — пропустит только этот источник.
 Если не осталось ни одного валидного узла, запуск отменяется с понятной ошибкой.
 
+## Приватность: WARP → подписка и прокси
+
+Флаги `--warp` и `--warp-native` делают две вещи:
+
+1. **HTTP(S)-запрос подписки** идёт через WARP, включая редиректы и удалённый DNS.
+2. **Каждый Xray-узел** подключается через WARP, а затем через VLESS/VMess/Trojan: `клиент → локальный Xray → WARP → конечный прокси → интернет`.
+
+Так сервер подписки и конечный прокси-сервер видят **IP выхода WARP**, а не IP вашего подключения.
+Внешний IP у клиента после цепочки остаётся IP конечного прокси-узла — WARP здесь первый hop, а не замена прокси.
+
+### Вариант A: warp-native без аккаунта (Debian/Ubuntu, рекомендуется для VDS)
+
+[distillium/warp-native](https://github.com/distillium/warp-native) создаёт WireGuard-интерфейс `warp`
+без `warp-cli` и Cloudflare-аккаунта. Установка запускается только явной командой от root:
+
+```bash
+# Debian/Ubuntu; установит WireGuard, wgcf и системные службы:
+sudo -E xray2socks warp --install
+
+# Проверка реального выхода через интерфейс:
+sudo -E xray2socks warp --native
+
+# Подписка и все узлы через warp:
+sudo -E xray2socks up --warp-native --refresh
+
+# Или сразу публичный SOCKS5 на VDS:
+sudo -E xray2socks up --warp-native \
+  --public --public-host 203.0.113.20 \
+  --auth 'proxyuser:длинный-случайный-пароль'
+```
+
+Установщик закреплён на **warp-native 3.0** и перед запуском проверяется по SHA-256
+(`afd6db07…c56c6`). Он включает `wg-quick@warp` и `warp-native-killswitch.service`.
+Узлы получают `streamSettings.sockopt.interface="warp"` и `mark=51888`, поэтому при падении
+интерфейса трафик не уйдёт мимо WARP через обычный маршрут. Подписка скачивается через
+`curl --interface warp` с выбранным User-Agent. Поддерживаются только Debian/Ubuntu.
+
+### Вариант B: SOCKS5 WARP (Windows/Linux/macOS)
+
+Для режима `--warp` используется современный `streamSettings.sockopt.dialerProxy`:
+TCP к узлу открывается через SOCKS5 WARP, затем поверх него поднимается VLESS/Reality/TLS.
+
+Утилита не скачивает Cloudflare silently. Сначала включите **Local proxy mode** в официальном
+[Cloudflare One Client](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/configure/modes/#local-proxy-mode) —
+по умолчанию он слушает `127.0.0.1:40000` на Windows, Linux и macOS.
+Можно использовать другой WARP-совместимый SOCKS5 endpoint через `--warp-host` и `--warp-port`.
+
+Проверка:
+
+```bash
+xray2socks warp
+# ✓ WARP работает · выходной IP …
+```
+
+Запуск всей цепочки:
+
+```bash
+xray2socks up --warp --refresh
+
+# Добавление новой подписки через WARP с другим User-Agent:
+xray2socks add https://sub.example.com/AbCdEf --warp --user-agent incy
+
+# Нестандартный endpoint (указание порта тоже включает WARP):
+xray2socks up --warp-host 127.0.0.1 --warp-port 40555
+```
+
+Геозапросы при `test` также выполняются через проверяемый прокси, а не напрямую с реального IP.
+Скачивание самого Xray-core с GitHub не входит в WARP-цепочку; оно происходит только при установке/обновлении ядра.
+WARP не даёт абсолютной анонимности: Cloudflare и конечный прокси видят свою часть маршрута.
+
+## User-Agent запроса подписки
+
+По умолчанию используется `happ`. Выбор профиля:
+
+```bash
+xray2socks up --refresh --user-agent happ
+xray2socks up --refresh --user-agent incy
+xray2socks up --refresh --user-agent koalaclash
+
+# Вернуть встроенный идентификатор утилиты:
+xray2socks up --refresh --user-agent xray2socks
+```
+
+Профиль применяется и к прямой загрузке, и к загрузке через `--warp`. На протокол VLESS/VMess/Trojan он не влияет.
+
+## Публичный SOCKS5 на VDS (`0.0.0.0`)
+
+Для Linux VDS есть отдельный безопасный режим `--public`. Он слушает все IPv4-интерфейсы,
+**обязательно требует `--auth`**, а `--public-host` подставляет адрес VDS в инструкции для клиентов:
+
+```bash
+xray2socks up \
+  --public \
+  --public-host 203.0.113.20 \
+  --auth 'proxyuser:длинный-случайный-пароль'
+```
+
+Вывод покажет `listener 0.0.0.0:1080 …` и `socks5h://203.0.113.20:1080`.
+Если `--public-host` не указан, утилита один раз попробует определить внешний IP через `api.ipify.org`,
+иначе напечатает `<IP-VDS>`.
+
+На клиенте:
+
+```bash
+curl --socks5 'proxyuser:ПАРОЛЬ@203.0.113.20:1080' https://ifconfig.me
+# Telegram/браузер: SOCKS5 203.0.113.20:1080 + логин/пароль
+```
+
+Откройте в облачном firewall и на самом VDS используемые TCP-порты (при включённом UDP — и UDP).
+Например, при `--no-auto --no-udp` достаточно одного TCP-порта `1081`/`1080`.
+Xray продолжает работать в фоне после выхода из shell: `xray2socks status`, остановка — `xray2socks down`.
+
+Чтобы не оставлять пароль в shell history, используйте переменную окружения:
+
+```bash
+export XRAY2SOCKS_AUTH='proxyuser:длинный-случайный-пароль'
+xray2socks up --public --public-host 203.0.113.20
+```
+
+> ⚠️ `--public` без авторизации отклоняется намеренно. Для домашней LAN можно использовать `--allow-lan --auth`.
+
 ## Порты
 
 | Порт | Назначение |
@@ -193,6 +318,13 @@ xray2socks up --auto-port 9080 --port-base 9081
 | `remove ID` (`rm`) | удалить по id/имени/номеру; `--all` |
 | `up [SOURCE...]` (`start`) | добавить переданные источники, собрать общий конфиг и запустить |
 | `up --refresh` | обновить все URL-подписки и перезапустить |
+| `warp` | проверить WARP SOCKS5 и показать его выходной IP |
+| `warp --native` | проверить account-free WireGuard WARP на Debian/Ubuntu |
+| `warp --install` | установить pinned distillium/warp-native 3.0 с проверкой SHA-256 |
+| `up --warp` | подписка и узлы через WARP → конечный прокси |
+| `up --warp-native` | подписка и узлы через WireGuard-интерфейс `warp` + kill-switch |
+| `up --warp` | подписка и узлы через WARP → конечный прокси |
+| `up --public` | публичный VDS-режим `0.0.0.0` с обязательным `--auth` |
 | `down` (`stop`) | остановить прокси |
 | `restart` | перезапустить на текущем сгенерированном конфиге |
 | `status` (`st`) | процесс, аптайм, порты; `--logs` — хвост error.log |
@@ -291,7 +423,7 @@ core/             # скачанный Xray-core
 Каталог меняется через `--home DIR` или `XRAY2SOCKS_HOME`.
 
 Переменные: `XRAY2SOCKS_SUB`, `XRAY2SOCKS_HOME`, `XRAY2SOCKS_XRAY`,
-`XRAY2SOCKS_AUTH` (`user:pass` для `test`), `NO_COLOR`, `FORCE_COLOR`.
+`XRAY2SOCKS_AUTH` (`user:pass` для `up` и `test`), `NO_COLOR`, `FORCE_COLOR`.
 
 > Подписки и отдельные ссылки — секреты. Они хранятся только в локальном каталоге данных.
 > Команды `sources`/`sources --json` показывают хост, но не токен URL, UUID или пароль.

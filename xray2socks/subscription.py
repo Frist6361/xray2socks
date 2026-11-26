@@ -4,22 +4,125 @@ from __future__ import annotations
 
 import base64
 import binascii
+import gzip
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 import uuid as uuid_lib
-from typing import Dict, List, Tuple
-from urllib.parse import parse_qs, unquote, urlsplit
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from . import __version__
 from .errors import NodeError, SubscriptionError
 from .models import Node, sort_nodes
 
 USER_AGENT = f"xray2socks/{__version__} (+https://github.com/)"
+USER_AGENT_PROFILES = {
+    "happ": "happ",
+    "incy": "incy",
+    "koalaclash": "koalaclash",
+    "xray2socks": USER_AGENT,
+}
+DEFAULT_USER_AGENT = "happ"
 DEFAULT_TIMEOUT = 30.0
+DEFAULT_WARP_HOST = "127.0.0.1"
+DEFAULT_WARP_PORT = 40000
+
+
+@dataclass(frozen=True)
+class FetchOptions:
+    """Network identity and optional first-hop WARP for subscription requests."""
+
+    user_agent: str = DEFAULT_USER_AGENT
+    warp_host: str = ""
+    warp_port: int = DEFAULT_WARP_PORT
+    warp_interface: str = ""
+
+    @property
+    def warp_enabled(self) -> bool:
+        return bool(self.warp_host)
+
+    @property
+    def native_enabled(self) -> bool:
+        return bool(self.warp_interface)
+
+    @property
+    def resolved_user_agent(self) -> str:
+        return USER_AGENT_PROFILES.get(self.user_agent, self.user_agent)
+
+    def validate(self) -> None:
+        if self.user_agent not in USER_AGENT_PROFILES:
+            raise SubscriptionError(f"неизвестный User-Agent: {self.user_agent}")
+        if self.warp_enabled and not 1 <= int(self.warp_port) <= 65535:
+            raise SubscriptionError(f"порт WARP вне диапазона 1..65535: {self.warp_port}")
+        if self.warp_enabled and self.native_enabled:
+            raise SubscriptionError("выберите только один первый hop: --warp или --warp-native")
+        if self.native_enabled and not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", self.warp_interface):
+            raise SubscriptionError(f"некорректное имя WARP-интерфейса: {self.warp_interface}")
 
 _WHITESPACE = re.compile(r"\s+")
+
+
+def _fetch_via_warp(url: str, options: FetchOptions, timeout: float) -> str:
+    """Fetch an HTTP(S) subscription through a WARP SOCKS5 endpoint."""
+    from . import probe
+
+    current = url
+    deadline = time.monotonic() + timeout
+    for _ in range(6):
+        try:
+            parts = urlsplit(current)
+            destination_port = parts.port
+        except (ValueError, UnicodeError) as exc:
+            raise SubscriptionError(f"некорректный URL редиректа подписки: {exc}") from exc
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise SubscriptionError("после редиректа получен неподдерживаемый URL подписки")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            break
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        try:
+            status, headers, body = probe.http_request(
+                options.warp_port,
+                parts.hostname,
+                path,
+                timeout=remaining,
+                proxy_host=options.warp_host,
+                tls=parts.scheme == "https",
+                user_agent=options.resolved_user_agent,
+                destination_port=destination_port,
+            )
+        except probe.ProbeError as exc:
+            raise SubscriptionError(f"запрос подписки через WARP не удался: {exc}") from exc
+
+        if status in (301, 302, 303, 307, 308):
+            location = headers.get("location")
+            if not location:
+                raise SubscriptionError(f"подписка вернула HTTP {status} без Location")
+            current = urljoin(current, location)
+            continue
+        if status != 200:
+            raise SubscriptionError(f"подписка через WARP недоступна: HTTP {status}")
+
+        if headers.get("content-encoding", "").casefold() == "gzip":
+            try:
+                body = gzip.decompress(body)
+            except OSError as exc:
+                raise SubscriptionError("не удалось распаковать gzip-ответ подписки") from exc
+        content_type = headers.get("content-type", "")
+        match = re.search(r"charset=([\w.-]+)", content_type, re.IGNORECASE)
+        charset = match.group(1) if match else "utf-8"
+        try:
+            return body.decode(charset, "replace")
+        except LookupError:
+            return body.decode("utf-8", "replace")
+
+    raise SubscriptionError("слишком много редиректов или истёк таймаут загрузки через WARP")
 
 
 # --------------------------------------------------------------------- fetch
@@ -34,7 +137,7 @@ def file_url_to_path(url: str) -> str:
     return urllib.request.url2pathname(path)
 
 
-def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
+def fetch(url: str, timeout: float = DEFAULT_TIMEOUT, options: Optional[FetchOptions] = None) -> str:
     """Download a subscription.
 
     Accepts ``http(s)://`` URLs, local paths, ``file://`` URLs and individual
@@ -42,6 +145,20 @@ def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     """
     if re.match(r"^(?:vless|vmess|trojan)://", url.strip(), re.IGNORECASE):
         return url.strip()
+
+    if options:
+        options.validate()
+    if options and options.warp_enabled and url.startswith(("http://", "https://")):
+        return _fetch_via_warp(url, options, timeout)
+    if options and options.native_enabled and url.startswith(("http://", "https://")):
+        from . import warp_native
+
+        return warp_native.fetch(
+            url,
+            options.resolved_user_agent,
+            interface=options.warp_interface,
+            timeout=timeout,
+        )
 
     if url.startswith("file://"):
         url = file_url_to_path(url)
@@ -53,7 +170,8 @@ def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
         except OSError as exc:
             raise SubscriptionError(f"не удалось прочитать {url}: {exc}") from exc
 
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    user_agent = options.resolved_user_agent if options else USER_AGENT_PROFILES[DEFAULT_USER_AGENT]
+    request = urllib.request.Request(url, headers={"User-Agent": user_agent, "Accept": "*/*"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             charset = response.headers.get_content_charset() or "utf-8"

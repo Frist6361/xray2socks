@@ -13,7 +13,8 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from . import __version__
 from .errors import ProbeError
@@ -162,6 +163,49 @@ class _SocksHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
 
 
+def http_request(
+    proxy_port: int,
+    host: str,
+    path: str = "/",
+    timeout: float = 10.0,
+    proxy_host: str = "127.0.0.1",
+    tls: bool = True,
+    auth: Tuple[Optional[str], Optional[str]] = (None, None),
+    user_agent: str = USER_AGENT,
+    destination_port: Optional[int] = None,
+) -> Tuple[int, Dict[str, str], bytes]:
+    """Perform a GET through SOCKS5 and return status, lowercase headers, body."""
+    connection = None
+    remote_port = destination_port or (443 if tls else 80)
+    try:
+        if tls:
+            context = ssl.create_default_context()
+            connection = _SocksHTTPSConnection(
+                (proxy_host, proxy_port), host, remote_port, timeout=timeout, auth=auth, context=context
+            )
+        else:
+            connection = _SocksHTTPConnection((proxy_host, proxy_port), host, remote_port, timeout=timeout, auth=auth)
+        host_header = host if remote_port in (80, 443) else f"{host}:{remote_port}"
+        connection.request(
+            "GET",
+            path or "/",
+            headers={
+                "Host": host_header,
+                "User-Agent": user_agent,
+                "Accept": "*/*",
+                "Connection": "close",
+            },
+        )
+        response = connection.getresponse()
+        headers = {key.lower(): value for key, value in response.headers.items()}
+        return response.status, headers, response.read()
+    except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+        raise ProbeError(str(exc)) from exc
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def http_get(
     proxy_port: int,
     host: str,
@@ -171,33 +215,17 @@ def http_get(
     tls: bool = True,
     auth: Tuple[Optional[str], Optional[str]] = (None, None),
 ) -> Tuple[int, bytes]:
-    """Perform a GET request through the local SOCKS5 proxy."""
-    connection = None
-    try:
-        if tls:
-            context = ssl.create_default_context()
-            connection = _SocksHTTPSConnection(
-                (proxy_host, proxy_port), host, 443, timeout=timeout, auth=auth, context=context
-            )
-        else:
-            connection = _SocksHTTPConnection((proxy_host, proxy_port), host, 80, timeout=timeout, auth=auth)
-        connection.request(
-            "GET",
-            path or "/",
-            headers={
-                "Host": host,
-                "User-Agent": USER_AGENT,
-                "Accept": "*/*",
-                "Connection": "close",
-            },
-        )
-        response = connection.getresponse()
-        return response.status, response.read()
-    except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
-        raise ProbeError(str(exc)) from exc
-    finally:
-        if connection is not None:
-            connection.close()
+    """Backward-compatible GET helper returning ``(status, body)``."""
+    status, _, body = http_request(
+        proxy_port,
+        host,
+        path,
+        timeout=timeout,
+        proxy_host=proxy_host,
+        tls=tls,
+        auth=auth,
+    )
+    return status, body
 
 
 # -------------------------------------------------------------------- probing
@@ -265,18 +293,41 @@ def egress_ip(
 
 
 
-def geo(ip: str, timeout: float = 8.0) -> dict:
-    """Best-effort geolocation of an IP (no API key required)."""
+def geo(
+    ip: str,
+    timeout: float = 8.0,
+    proxy_port: Optional[int] = None,
+    proxy_host: str = "127.0.0.1",
+    auth=(None, None),
+) -> dict:
+    """Best-effort geolocation without leaking the host IP when proxied."""
     endpoints = (
         f"https://ipwho.is/{ip}",
         f"http://ip-api.com/json/{ip}?fields=status,country,countryCode,city,isp",
     )
     for url in endpoints:
-        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                data = json.loads(response.read().decode("utf-8", "replace"))
-        except (urllib.error.URLError, OSError, ValueError):
+            if proxy_port is not None:
+                parts = urlsplit(url)
+                path = parts.path + (f"?{parts.query}" if parts.query else "")
+                status, _, body = http_request(
+                    proxy_port,
+                    parts.hostname or "",
+                    path,
+                    timeout=timeout,
+                    proxy_host=proxy_host,
+                    tls=parts.scheme == "https",
+                    destination_port=parts.port,
+                    auth=auth,
+                )
+                if status != 200:
+                    continue
+                data = json.loads(body.decode("utf-8", "replace"))
+            else:
+                request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    data = json.loads(response.read().decode("utf-8", "replace"))
+        except (urllib.error.URLError, OSError, ValueError, ProbeError):
             continue
         if not isinstance(data, dict):
             continue
@@ -310,7 +361,7 @@ def measure(
 
     result = ProbeResult(port=port, ok=True, ip=ip, latency_ms=latency)
     if with_geo:
-        details = geo(ip)
+        details = geo(ip, proxy_port=port, proxy_host=proxy_host, auth=auth)
         result.country = details.get("country", "")
         result.city = details.get("city", "")
         result.isp = details.get("isp", "")

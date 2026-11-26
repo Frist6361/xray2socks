@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xray2socks"
-version = "0.2.0"
+version = "0.3.0"
 description = "Несколько подписок Xray/V2Ray и отдельных конфигов → локальные SOCKS5-прокси одной командой"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "xray2socks contributors" }]
-keywords = ["xray", "vless", "vmess", "trojan", "reality", "socks5", "proxy", "vpn", "subscription", "cli"]
+keywords = ["xray", "vless", "vmess", "trojan", "reality", "socks5", "proxy", "vpn", "subscription", "cli", "warp", "wireguard", "vds"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",

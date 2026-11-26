@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from . import __version__, config, core, probe, runner, sources, ui
+from . import __version__, config, core, probe, runner, sources, subscription, ui, warp_native
 from .errors import ProcessError, SubscriptionError, Xray2SocksError
 
 PROGRAM = "xray2socks"
@@ -32,6 +32,12 @@ EPILOG = """\
   xray2socks remove src-1234567890               # убрать источник
   xray2socks status                              # что запущено и как долго
   xray2socks down                                # остановить
+  xray2socks up --warp --refresh                 # подписка и узлы через WARP
+  sudo -E xray2socks warp --install              # Debian/Ubuntu: warp-native без аккаунта
+  sudo -E xray2socks up --warp-native --refresh  # WireGuard interface + kill-switch
+  xray2socks add URL --warp --user-agent incy    # WARP + User-Agent подписки
+  xray2socks warp                                # проверить WARP SOCKS5
+  xray2socks up --public --public-host IP --auth user:pass  # публичный VDS
   xray2socks up --allow-lan --auth user:pass     # доступ из локальной сети
   xray2socks install-core                        # скачать/обновить Xray-core
 """
@@ -73,7 +79,11 @@ def _prepare_streams() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
-def _register_up_sources(args, home: Path) -> List[Tuple[sources.Source, bool]]:
+def _register_up_sources(
+    args,
+    home: Path,
+    fetch_options: subscription.FetchOptions,
+) -> List[Tuple[sources.Source, bool]]:
     """Add locations passed to ``up`` and return ``(source, created)`` pairs."""
     locations = list(getattr(args, "urls", None) or [])
     locations.extend(getattr(args, "sub_file", None) or [])
@@ -84,7 +94,7 @@ def _register_up_sources(args, home: Path) -> List[Tuple[sources.Source, bool]]:
 
     registered = []
     for location in locations:
-        registered.append(sources.add_source(home, location))
+        registered.append(sources.add_source(home, location, fetch_options=fetch_options))
     return registered
 
 
@@ -97,11 +107,68 @@ def _parse_auth(raw: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     return user, password
 
 
+def _public_mode(args) -> bool:
+    return bool(getattr(args, "public", False) or getattr(args, "public_host", ""))
+
+
+def _validate_public_mode(args, username: Optional[str]) -> None:
+    if _public_mode(args) and not username:
+        raise Xray2SocksError("--public требует --auth ЛОГИН:ПАРОЛЬ — открытый публичный SOCKS5 небезопасен")
+
+
 def _resolve_listen(args) -> str:
+    if _public_mode(args):
+        return "0.0.0.0"
     listen = getattr(args, "listen", None) or "127.0.0.1"
     if getattr(args, "allow_lan", False) and listen in ("127.0.0.1", "localhost"):
         listen = "0.0.0.0"
     return listen
+
+
+def _fetch_options(args) -> subscription.FetchOptions:
+    warp_host = getattr(args, "warp_host", subscription.DEFAULT_WARP_HOST)
+    warp_port = getattr(args, "warp_port", subscription.DEFAULT_WARP_PORT)
+    warp_enabled = bool(getattr(args, "warp", False))
+    warp_enabled = warp_enabled or warp_host != subscription.DEFAULT_WARP_HOST or warp_port != subscription.DEFAULT_WARP_PORT
+    options = subscription.FetchOptions(
+        user_agent=getattr(args, "user_agent", subscription.DEFAULT_USER_AGENT),
+        warp_host=warp_host if warp_enabled else "",
+        warp_port=warp_port,
+        warp_interface=getattr(args, "warp_interface", warp_native.DEFAULT_INTERFACE)
+        if getattr(args, "warp_native", False)
+        else "",
+    )
+    options.validate()
+    return options
+
+
+def _require_warp(options: subscription.FetchOptions, timeout: float = 2.0) -> None:
+    if options.native_enabled:
+        ip, latency = warp_native.egress_ip(options.warp_interface, timeout=10)
+        ui.line("WARP native", f"интерфейс {options.warp_interface} · {ip} · {latency} мс")
+        return
+    if not options.warp_enabled:
+        return
+    if not runner.port_open(options.warp_host, options.warp_port, timeout=timeout):
+        raise ProcessError(
+            f"WARP SOCKS5 недоступен на {options.warp_host}:{options.warp_port}.\n"
+            "В Cloudflare One Client включите Local proxy mode (порт 40000) "
+            "или укажите --warp-host/--warp-port. Проверка: xray2socks warp"
+        )
+    ui.line("WARP", f"{options.warp_host}:{options.warp_port} · первый hop для подписки и узлов")
+
+
+def _detect_public_host() -> str:
+    """Best-effort VDS address discovery; never blocks startup for long."""
+    import ipaddress
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=4) as response:
+            candidate = response.read(128).decode("ascii", "ignore").strip()
+        return str(ipaddress.ip_address(candidate))
+    except (OSError, ValueError):
+        return ""
 
 
 # ----------------------------------------------------------------------- plan
@@ -247,22 +314,32 @@ def _print_probe_results(results: Sequence[probe.ProbeResult], verbose: bool = F
     ui.table(["порт", "выходной IP", "страна", "задержка"], rows, aligns=["right", "left", "left", "right"])
 
 
-def _print_usage(rendered: config.Rendered, options: config.Options) -> None:
+def _print_usage(rendered: config.Rendered, options: config.Options, public_host: str = "") -> None:
     ports = rendered.ports
     first = ports[0]
     span = f"{first}" if len(ports) == 1 else f"{first} … {ports[-1]}"
     auth_note = "с логином и паролем" if options.username else "без авторизации"
+    local_host = runner.probe_host(options.listen)
+    example_host = public_host or local_host
+
     ui.blank()
-    ui.line("SOCKS5", f"{ui.paint('127.0.0.1', 'bold')}:{span} ({auth_note})", label_width=8)
-    if options.listen not in ("127.0.0.1", "localhost"):
-        ui.line("из сети", f"{options.listen}:{span}", label_width=8)
+    if public_host or options.listen not in ("127.0.0.1", "localhost", "::1"):
+        ui.line("listener", f"{options.listen}:{span} ({auth_note})", label_width=10)
+    if public_host:
+        ui.line("публичный", f"{ui.paint(f'socks5h://{public_host}:{first}', 'bold')}", label_width=10)
+        udp_hint = " и те же порты/udp" if options.udp else ""
+        ui.hint(f"на VDS откройте в firewall порты {first}-{ports[-1]}/tcp{udp_hint}")
+    elif options.listen not in ("127.0.0.1", "localhost", "::1"):
+        ui.line("из сети", f"<IP-этого-компьютера>:{span}", label_width=10)
+    else:
+        ui.line("SOCKS5", f"{local_host}:{span} ({auth_note})", label_width=10)
 
     if options.username:
-        ui.hint(f"curl --socks5 {options.username}:ВАШ_ПАРОЛЬ@127.0.0.1:{first} https://ifconfig.me")
-        ui.hint(f"браузер: 127.0.0.1:{first} · логин {options.username} · пароль из --auth")
+        ui.hint(f"curl --socks5 {options.username}:ВАШ_ПАРОЛЬ@{example_host}:{first} https://ifconfig.me")
+        ui.hint(f"браузер: {example_host}:{first} · логин {options.username} · пароль из --auth")
     else:
-        ui.hint(f"curl --socks5-hostname 127.0.0.1:{first} https://ifconfig.me")
-        ui.hint(f"браузер/Telegram: socks5h://127.0.0.1:{first} (DNS — через прокси)")
+        ui.hint(f"curl --socks5-hostname {example_host}:{first} https://ifconfig.me")
+        ui.hint(f"браузер/Telegram: socks5h://{example_host}:{first} (DNS — через прокси)")
 
 
 def _print_hints() -> None:
@@ -291,10 +368,14 @@ def cmd_add(args) -> int:
     if args.name and len(args.locations) > 1:
         raise SubscriptionError("--name можно использовать только при добавлении одного источника")
 
+    fetch_options = _fetch_options(args)
+    _require_warp(fetch_options)
+    ui.line("User-Agent", fetch_options.resolved_user_agent)
+
     succeeded = 0
     for location in args.locations:
         try:
-            source, created = sources.add_source(home, location, name=args.name or "")
+            source, created = sources.add_source(home, location, name=args.name or "", fetch_options=fetch_options)
         except Xray2SocksError as exc:
             ui.fail(str(exc))
             continue
@@ -309,6 +390,49 @@ def cmd_add(args) -> int:
         ui.hint(f"запустить все: {PROGRAM} up --refresh")
         return 0
     return 1
+
+
+def cmd_warp(args) -> int:
+    ui.banner(__version__)
+    ui.blank()
+
+    if args.install:
+        warp_native.install()
+        ui.ok("warp-native установлен")
+        ui.hint(f"проверка: {PROGRAM} warp --native · запуск цепочки: {PROGRAM} up --warp-native")
+        return 0
+
+    if args.warp_native:
+        interface = args.warp_interface
+        ui.line("interface", f"{interface} · WireGuard")
+        ip, latency = warp_native.egress_ip(interface, timeout=args.timeout)
+        location = "—"
+        if not args.no_geo:
+            details = warp_native.geo(ip, interface)
+            location = " / ".join(bit for bit in (details.get("country"), details.get("city")) if bit) or "—"
+        ui.ok(f"warp-native работает · выходной IP {ip} · {location} · {latency} мс")
+        ui.hint(f"подписка и все узлы через интерфейс: sudo -E {PROGRAM} up --warp-native --refresh")
+        return 0
+
+    host, port = args.warp_host, args.warp_port
+    ui.line("endpoint", f"{host}:{port} · SOCKS5")
+
+    if not runner.port_open(host, port, timeout=2):
+        ui.fail("WARP SOCKS5 недоступен")
+        ui.hint("Cloudflare One Client: включите Local proxy mode на 127.0.0.1:40000")
+        ui.hint("https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/configure/modes/#local-proxy-mode")
+        ui.hint("На Debian/Ubuntu без аккаунта: sudo -E xray2socks warp --install")
+        return 1
+
+    result = probe.measure(port, proxy_host=host, timeout=args.timeout, with_geo=not args.no_geo)
+    if not result.ok:
+        ui.fail(probe.friendly_error(result.error))
+        ui.hint("Порт открыт, но это не рабочий SOCKS5 WARP либо у WARP нет выхода в сеть")
+        return 1
+
+    ui.ok(f"WARP работает · выходной IP {result.ip} · {result.location} · {result.latency_ms} мс")
+    ui.hint(f"подписка и все узлы через WARP: {PROGRAM} up --warp --refresh")
+    return 0
 
 
 def cmd_sources(args) -> int:
@@ -377,11 +501,15 @@ def cmd_up(args) -> int:
     ui.banner(__version__)
     ui.blank()
 
-    for source, created in _register_up_sources(args, home):
+    fetch_options = _fetch_options(args)
+    _require_warp(fetch_options)
+    ui.line("User-Agent", fetch_options.resolved_user_agent)
+
+    for source, created in _register_up_sources(args, home, fetch_options):
         action = "добавлен" if created else "уже есть"
         ui.line(action, f"{source.name} · {source.node_count} узл. · {source.display_location}")
 
-    collection = sources.load_collection(home, refresh=args.refresh)
+    collection = sources.load_collection(home, refresh=args.refresh, fetch_options=fetch_options)
     nodes = collection.nodes
     ui.line(
         "источники",
@@ -408,8 +536,10 @@ def cmd_up(args) -> int:
             aligns=["left", "left", "right", "left"],
         )
 
-    username, password = _parse_auth(getattr(args, "auth", None))
+    username, password = _parse_auth(getattr(args, "auth", None) or os.environ.get("XRAY2SOCKS_AUTH"))
     listen = _resolve_listen(args)
+    public_mode = _public_mode(args)
+    _validate_public_mode(args, username)
     if listen not in ("127.0.0.1", "localhost", "::1") and not username:
         ui.warn("прокси смотрит в сеть без пароля — добавьте --auth логин:пароль")
 
@@ -426,6 +556,9 @@ def cmd_up(args) -> int:
         log_level=args.log_level,
         access_log=args.access_log,
         log_dir=home / "logs",
+        warp_host=fetch_options.warp_host or None,
+        warp_port=fetch_options.warp_port,
+        warp_interface=fetch_options.warp_interface or None,
     )
     rendered = config.build(nodes, options)
 
@@ -473,12 +606,15 @@ def cmd_up(args) -> int:
         f"{ui.paint('запущен', 'green')} · pid {state.pid} · {len(rendered.ports)} порт(ов)",
     )
     _write_plan(home, rendered, collection.description)
+    public_host = ""
+    if public_mode:
+        public_host = getattr(args, "public_host", "") or _detect_public_host() or "<IP-VDS>"
 
     ui.blank()
     _print_endpoints(rendered)
 
     if args.no_test:
-        _print_usage(rendered, options)
+        _print_usage(rendered, options, public_host=public_host)
         _print_hints()
         return 0
 
@@ -504,7 +640,7 @@ def cmd_up(args) -> int:
     else:
         ui.ok(f"все {len(results)} портов отвечают")
 
-    _print_usage(rendered, options)
+    _print_usage(rendered, options, public_host=public_host)
     _print_hints()
     return 0
 
@@ -759,6 +895,8 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--listen", metavar="ADDR", default=os.environ.get("XRAY2SOCKS_LISTEN", "127.0.0.1"),
                     help="адрес прослушивания (по умолчанию 127.0.0.1)")
     up.add_argument("--allow-lan", action="store_true", help="слушать 0.0.0.0 (нужен --auth!)")
+    up.add_argument("--public", action="store_true", help="публичный VDS-режим: 0.0.0.0 + обязательный --auth")
+    up.add_argument("--public-host", metavar="HOST", default="", help="внешний IP/домен VDS для подсказок клиентам")
     up.add_argument("--auto-port", type=int, default=config.DEFAULT_AUTO_PORT,
                     help="порт «авто» с балансировщиком (по умолчанию 1080)")
     up.add_argument("--port-base", type=int, default=config.DEFAULT_PORT_BASE,
@@ -773,6 +911,13 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--access-log", action="store_true", help="писать access.log")
     up.add_argument("--core", metavar="PATH", help="путь к своему бинарнику Xray")
     up.add_argument("--core-version", metavar="VER", help="скачать конкретную версию Xray")
+    up.add_argument("--warp", action="store_true", help="подписка и узлы через WARP SOCKS5, затем через прокси")
+    up.add_argument("--warp-native", action="store_true", help="Debian/Ubuntu: WARP через WireGuard-интерфейс без аккаунта")
+    up.add_argument("--warp-interface", default=warp_native.DEFAULT_INTERFACE, metavar="IFACE", help=argparse.SUPPRESS)
+    up.add_argument("--warp-host", default=subscription.DEFAULT_WARP_HOST, metavar="HOST", help="адрес WARP SOCKS5")
+    up.add_argument("--warp-port", type=int, default=subscription.DEFAULT_WARP_PORT, metavar="PORT", help="порт WARP SOCKS5")
+    up.add_argument("--user-agent", choices=list(subscription.USER_AGENT_PROFILES), default=subscription.DEFAULT_USER_AGENT,
+                    help="User-Agent загрузки подписки: happ, incy, koalaclash или xray2socks")
     up.add_argument("--refresh", action="store_true", help="перекачать все сохранённые подписки")
     up.add_argument("--no-test", action="store_true", help="не проверять выходной IP")
     up.add_argument("--no-geo", action="store_true", help="не запрашивать геоданные при проверке")
@@ -782,6 +927,22 @@ def build_parser() -> argparse.ArgumentParser:
     adding = add("add", ["add-source"], "добавить одну или несколько подписок/файлов/ссылок", cmd_add)
     adding.add_argument("locations", nargs="+", metavar="SOURCE", help="URL, путь к файлу или vless/vmess/trojan-ссылка")
     adding.add_argument("--name", metavar="NAME", help="понятное имя (только для одного источника)")
+    adding.add_argument("--warp", action="store_true", help="загрузить подписку через WARP SOCKS5")
+    adding.add_argument("--warp-native", action="store_true", help="загрузить подписку через WireGuard-интерфейс warp")
+    adding.add_argument("--warp-interface", default=warp_native.DEFAULT_INTERFACE, metavar="IFACE", help=argparse.SUPPRESS)
+    adding.add_argument("--warp-host", default=subscription.DEFAULT_WARP_HOST, metavar="HOST", help=argparse.SUPPRESS)
+    adding.add_argument("--warp-port", type=int, default=subscription.DEFAULT_WARP_PORT, metavar="PORT", help=argparse.SUPPRESS)
+    adding.add_argument("--user-agent", choices=list(subscription.USER_AGENT_PROFILES), default=subscription.DEFAULT_USER_AGENT,
+                        help="User-Agent: happ, incy, koalaclash или xray2socks")
+
+    warp = add("warp", [], "проверить WARP или установить account-free warp-native", cmd_warp)
+    warp.add_argument("--install", action="store_true", help="Debian/Ubuntu: установить distillium/warp-native (нужен root)")
+    warp.add_argument("--warp-native", "--native", action="store_true", help="проверить выход через WireGuard-интерфейс warp")
+    warp.add_argument("--warp-interface", default=warp_native.DEFAULT_INTERFACE, metavar="IFACE", help="имя WARP-интерфейса")
+    warp.add_argument("--warp-host", default=subscription.DEFAULT_WARP_HOST, metavar="HOST", help="адрес WARP SOCKS5")
+    warp.add_argument("--warp-port", type=int, default=subscription.DEFAULT_WARP_PORT, metavar="PORT", help="порт WARP SOCKS5")
+    warp.add_argument("--timeout", type=float, default=12.0, help="таймаут проверки")
+    warp.add_argument("--no-geo", action="store_true", help="не запрашивать геоданные")
 
     listing_sources = add("sources", ["configs"], "показать сохранённые источники", cmd_sources)
     listing_sources.add_argument("--json", action="store_true", help="машиночитаемый вывод без секретов")
