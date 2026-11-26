@@ -19,6 +19,8 @@
 
 ### Исправлено
 
+- `warp --install` гарантированно устанавливает `curl` и `ca-certificates` до запуска upstream.
+- Вместо неподписанного `wgcf latest` используется pinned **wgcf 2.3.1** с SHA-256 для `amd64`, `arm64`, `armv7`; upstream-скрипт запускается только с preloaded и проверенным binary.
 - Геозапросы при проверке выполняются через проверяемый прокси, а не напрямую с реального IP.
 - Malformed `Location` в WARP-редиректе превращается в `SubscriptionError` и позволяет использовать кэш.
 - SOCKS5 HTTP helper поддерживает кастомный destination port и возвращает заголовки ответа.

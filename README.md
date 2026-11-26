@@ -203,7 +203,10 @@ sudo -E xray2socks up --warp-native \
 ```
 
 Установщик закреплён на **warp-native 3.0** и перед запуском проверяется по SHA-256
-(`afd6db07…c56c6`). Он включает `wg-quick@warp` и `warp-native-killswitch.service`.
+(`afd6db07…c56c6`). Дополнительно `warp --install` ставит `curl` и `ca-certificates`,
+а **wgcf 2.3.1** скачивается по закреплённому URL и проверяется по SHA-256 для `amd64`, `arm64` и `armv7`.
+Обращение upstream к неподписанному `releases/latest` удаляется из скрипта перед его запуском.
+Установка включает `wg-quick@warp` и `warp-native-killswitch.service`.
 Узлы получают `streamSettings.sockopt.interface="warp"` и `mark=51888`, поэтому при падении
 интерфейса трафик не уйдёт мимо WARP через обычный маршрут. Подписка скачивается через
 `curl --interface warp` с выбранным User-Agent. Поддерживаются только Debian/Ubuntu.
