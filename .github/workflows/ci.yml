@@ -9,7 +9,7 @@ on:
 jobs:
   lint:
     name: Ruff
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,14 +24,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest]
         python: ["3.9", "3.13"]
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python: "3.10"
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python: "3.11"
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python: "3.12"
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +44,7 @@ jobs:
 
   package:
     name: Build sdist & wheel
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [lint, test]
     steps:
       - uses: actions/checkout@v4
