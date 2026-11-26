@@ -183,7 +183,7 @@ def line(label: str, value: str = "", label_width: int = 12) -> None:
     """``label   value`` with a dim label column."""
     if Theme.quiet:
         return
-    painted_label = paint(pad(label, label_width), "grey")
+    painted_label = paint(pad(label + " ", label_width), "grey")
     print(f"  {painted_label}{value}")
 
 

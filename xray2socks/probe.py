@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import http.client
 import ipaddress
 import json
@@ -79,12 +78,13 @@ def socks5_connect(
         elif method != 0x00:
             raise ProbeError("SOCKS5: нет подходящего метода аутентификации")
 
-        host_bytes = dest_host.encode("idna") if not _is_ip(dest_host) else dest_host.encode("ascii")
-        atyp = 0x01 if _is_ipv4(dest_host) else 0x04 if _is_ipv6(dest_host) else 0x03
-        if atyp == 0x03:
-            request = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes
+        if _is_ip(dest_host):
+            address = ipaddress.ip_address(dest_host)
+            atyp = 0x01 if address.version == 4 else 0x04
+            request = b"\x05\x01\x00" + bytes([atyp]) + address.packed
         else:
-            request = b"\x05\x01\x00" + bytes([atyp]) + host_bytes
+            host_bytes = dest_host.encode("idna")
+            request = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes
         request += struct.pack(">H", int(dest_port))
         sock.sendall(request)
 
@@ -348,6 +348,18 @@ def _port_open(host: str, port: int) -> bool:
         return False
 
 
-def basic_auth_header(username: str, password: str) -> str:  # pragma: no cover - helper for snippets
-    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
-    return f"Basic {token}"
+def friendly_error(error: str) -> str:
+    """Turn noisy TLS/socket traces into a short actionable diagnostic."""
+    lowered = error.casefold()
+    if "no authentication" in lowered or "неверный логин" in lowered:
+        return "нужен логин/пароль SOCKS5"
+    if "handshake" in lowered or "timed out" in lowered or "timeout" in lowered or "таймаут" in lowered:
+        return "узел не отвечает (таймаут)"
+    if "connection refused" in lowered or "10061" in lowered or "отклонён" in lowered:
+        return "соединение отклонено"
+    if "name or service not known" in lowered or "getaddrinfo" in lowered or "11001" in lowered:
+        return "не удалось разрешить домен"
+    if "certificate" in lowered or "ssl" in lowered:
+        return "ошибка TLS/сертификата"
+    # A response can contain several endpoint attempts; show the first useful one.
+    return error.split("; ", 1)[0] if error else "неизвестная ошибка"

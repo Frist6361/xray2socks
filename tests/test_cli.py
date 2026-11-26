@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from xray2socks import __version__, cli
+from xray2socks import __version__, cli, config, ui
 from xray2socks.errors import Xray2SocksError
+from xray2socks.models import Node
 
 
 def test_up_defaults():
@@ -13,7 +14,7 @@ def test_up_defaults():
     args = parser.parse_args(["up", "https://example.com/sub"])
 
     assert args.handler is cli.cmd_up
-    assert args.url == "https://example.com/sub"
+    assert args.urls == ["https://example.com/sub"]
     assert args.auto_port == 1080
     assert args.port_base == 1081
     assert args.strategy == "leastLoad"
@@ -73,3 +74,50 @@ def test_allow_lan_switches_listen_address():
 
 def test_version_string_is_exposed():
     assert __version__.count(".") == 2
+
+
+def test_up_accepts_multiple_sources():
+    parser = cli.build_parser()
+    args = parser.parse_args(["up", "https://one.example/sub", "./links.txt", "vless://abc"])
+
+    assert args.urls == ["https://one.example/sub", "./links.txt", "vless://abc"]
+
+
+def test_source_management_commands():
+    parser = cli.build_parser()
+
+    adding = parser.parse_args(["add", "https://one.example/sub", "./links.txt", "--name", ""])
+    assert adding.handler is cli.cmd_add
+    assert len(adding.locations) == 2
+
+    listing = parser.parse_args(["configs", "--json"])
+    assert listing.handler is cli.cmd_sources
+
+    removing = parser.parse_args(["rm", "src-123"])
+    assert removing.handler is cli.cmd_remove
+    assert removing.identifier == "src-123"
+
+
+def test_source_filters_and_verbose_probe():
+    parser = cli.build_parser()
+
+    listing = parser.parse_args(["list", "--source", "main"])
+    testing = parser.parse_args(["test", "--source", "main", "--verbose"])
+
+    assert listing.source == "main"
+    assert testing.source == "main"
+    assert testing.verbose is True
+
+
+def test_usage_never_prints_socks_password(capsys):
+    node = Node(scheme="vless", address="203.0.113.10", port=443, uuid="11111111-2222-3333-4444-555555555555")
+    options = config.Options(username="user", password="very-secret-password")
+    rendered = config.build([node], options)
+    ui.configure(color=False, quiet=False)
+
+    cli._print_usage(rendered, options)
+    output = capsys.readouterr().out
+
+    assert "very-secret-password" not in output
+    assert "ВАШ_ПАРОЛЬ" in output
+    assert "user" in output

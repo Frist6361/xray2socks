@@ -69,6 +69,12 @@ class Node:
 
     raw: str = field(default="", repr=False)
 
+    # Коллекция источников: не участвует в outbound или дедупликации.
+    origin: str = ""
+    origin_id: str = ""
+    origins: List[str] = field(default_factory=list)
+    origin_ids: List[str] = field(default_factory=list)
+
     # ------------------------------------------------------------------ info
     @property
     def server(self) -> str:
@@ -95,34 +101,69 @@ class Node:
         return f"{network} · {security}" if security else network
 
     @property
-    def fingerprint_of(self) -> str:
-        return f"{self.scheme}://{self.server}"
+    def source_names(self) -> List[str]:
+        return list(self.origins) if self.origins else ([self.origin] if self.origin else [])
 
-    def same_as(self, other: "Node") -> bool:
-        """Cheap dedupe key: identical endpoint + credentials + transport."""
+    @property
+    def source_ids(self) -> List[str]:
+        return list(self.origin_ids) if self.origin_ids else ([self.origin_id] if self.origin_id else [])
+
+    @property
+    def origin_label(self) -> str:
+        names = self.source_names
+        if not names:
+            return ""
+        return names[0] + (f" +{len(names) - 1}" if len(names) > 1 else "")
+
+    def add_origin(self, name: str, source_id: str = "") -> None:
+        """Track every source containing this node, including deduplicated ones."""
+        if name:
+            if not self.origin:
+                self.origin = name
+            if self.origin not in self.origins:
+                self.origins.append(self.origin)
+            if name not in self.origins:
+                self.origins.append(name)
+        if source_id:
+            if not self.origin_id:
+                self.origin_id = source_id
+            if self.origin_id not in self.origin_ids:
+                self.origin_ids.append(self.origin_id)
+            if source_id not in self.origin_ids:
+                self.origin_ids.append(source_id)
+
+    def identity(self) -> tuple:
+        """Everything that changes the actual outbound, excluding its name/source."""
         return (
             self.scheme,
             self.address,
             self.port,
-            self.uuid or self.password,
+            self.uuid,
+            self.password,
+            self.encryption,
+            self.alter_id,
+            self.cipher,
+            self.flow,
             self.network,
             self.security,
-            self.flow,
             self.sni,
+            self.fingerprint,
+            self.public_key,
+            self.short_id,
+            self.spider_x,
             self.path,
+            self.host,
             self.service_name,
-        ) == (
-            other.scheme,
-            other.address,
-            other.port,
-            other.uuid or other.password,
-            other.network,
-            other.security,
-            other.flow,
-            other.sni,
-            other.path,
-            other.service_name,
+            self.grpc_mode,
+            self.xhttp_mode,
+            self.header_type,
+            tuple(self.alpn),
+            self.allow_insecure,
         )
+
+    def same_as(self, other: "Node") -> bool:
+        """Cheap dedupe key: identical endpoint, credentials and transport."""
+        return self.identity() == other.identity()
 
     # -------------------------------------------------------------- outbound
     def outbound(self, tag: str) -> Dict[str, Any]:
@@ -219,9 +260,17 @@ class Node:
 
 
 def sort_nodes(nodes: List[Node]) -> List[Node]:
-    """Stable order: keep subscription order, but pull duplicates out."""
+    """Stable O(n) dedupe that preserves every source membership."""
     unique: List[Node] = []
+    seen = {}
     for node in nodes:
-        if not any(node.same_as(seen) for seen in unique):
+        identity = node.identity()
+        existing = seen.get(identity)
+        if existing is None:
+            seen[identity] = node
             unique.append(node)
+            continue
+        for index, name in enumerate(node.source_names):
+            source_id = node.source_ids[index] if index < len(node.source_ids) else ""
+            existing.add_origin(name, source_id)
     return unique

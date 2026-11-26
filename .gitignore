@@ -4,6 +4,9 @@ data/
 .fresh/
 .auth/
 subscription*.txt
+sources.json
+sources.json.tmp
+sources/
 config.json
 plan.json
 state.json

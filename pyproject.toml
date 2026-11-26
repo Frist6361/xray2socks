@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xray2socks"
-version = "0.1.0"
-description = "Подписка Xray/V2Ray (VLESS, VMess, Trojan) → локальные SOCKS5-прокси одной командой"
+version = "0.2.0"
+description = "Несколько подписок Xray/V2Ray и отдельных конфигов → локальные SOCKS5-прокси одной командой"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -44,7 +44,7 @@ Changelog = "https://github.com/your-name/xray2socks/releases"
 packages = ["xray2socks"]
 
 [tool.hatch.build.targets.sdist]
-include = ["xray2socks", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["xray2socks", "tests", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
 
 [tool.ruff]
 line-length = 120

@@ -11,31 +11,29 @@ import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
 
-from . import __version__, config, core, probe, runner, subscription, ui
+from . import __version__, config, core, probe, runner, sources, ui
 from .errors import ProcessError, SubscriptionError, Xray2SocksError
-from .models import Node
 
 PROGRAM = "xray2socks"
 
 CONFIG_FILE = "config.json"
 PLAN_FILE = "plan.json"
-SUB_FILE = "subscription.txt"
-SUB_URL_FILE = "subscription.url"
-LINKS_FILE = "subscription.links.txt"
 
 EPILOG = """\
 примеры:
-  xray2socks up https://sub.example.com/AbCdEf   # подписка → локальные SOCKS5
-  xray2socks up                                 # поднять из сохранённой подписки
-  xray2socks up --refresh                       # перекачать подписку и перезапустить
-  xray2socks list                               # узлы и порты
-  xray2socks test                               # выходной IP на каждом порту
-  xray2socks status                             # что запущено и как долго
-  xray2socks down                               # остановить
-  xray2socks up --allow-lan --auth user:pass    # доступ из локальной сети с паролем
-  xray2socks install-core                       # скачать/обновить Xray-core
+  xray2socks up https://sub.example.com/AbCdEf   # добавить подписку и запустить
+  xray2socks add https://other.example.com/XyZ   # добавить ещё одну подписку
+  xray2socks add ./links.txt 'vless://…'         # файл и отдельная ссылка
+  xray2socks sources                             # все сохранённые источники
+  xray2socks up --refresh                        # обновить все и перезапустить
+  xray2socks list --source other.example.com     # узлы одного источника
+  xray2socks test --source src-1234567890        # проверить только его порты
+  xray2socks remove src-1234567890               # убрать источник
+  xray2socks status                              # что запущено и как долго
+  xray2socks down                                # остановить
+  xray2socks up --allow-lan --auth user:pass     # доступ из локальной сети
+  xray2socks install-core                        # скачать/обновить Xray-core
 """
 
 
@@ -75,68 +73,19 @@ def _prepare_streams() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
-def _host_of(url: str) -> str:
-    if not url:
-        return ""
-    if "://" not in url:
-        return url
-    return urlsplit(url).hostname or url
+def _register_up_sources(args, home: Path) -> List[Tuple[sources.Source, bool]]:
+    """Add locations passed to ``up`` and return ``(source, created)`` pairs."""
+    locations = list(getattr(args, "urls", None) or [])
+    locations.extend(getattr(args, "sub_file", None) or [])
 
+    env_url = os.environ.get("XRAY2SOCKS_SUB")
+    if env_url and not locations:
+        locations.append(env_url)
 
-def _read_cached_url(home: Path) -> str:
-    path = home / SUB_URL_FILE
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
-def _cache_body(home: Path, body: str, url: str = "") -> None:
-    (home / SUB_FILE).write_text(body, encoding="utf-8")
-    if url:
-        (home / SUB_URL_FILE).write_text(url + "\n", encoding="utf-8")
-    with contextlib.suppress(SubscriptionError):
-        (home / LINKS_FILE).write_text(subscription.decode(body) + "\n", encoding="utf-8")
-
-
-def _load_nodes(args, home: Path) -> Tuple[List[Node], List[Tuple[str, str]], str]:
-    """Return ``(nodes, skipped, source_description)``."""
-    url = getattr(args, "url", None) or os.environ.get("XRAY2SOCKS_SUB")
-    sub_file = getattr(args, "sub_file", None)
-    refresh = bool(getattr(args, "refresh", False))
-
-    if sub_file:
-        path = Path(sub_file).expanduser()
-        try:
-            body = path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            raise SubscriptionError(f"не удалось прочитать {path}: {exc}") from exc
-        _cache_body(home, body)
-        nodes, skipped = subscription.parse_links(body)
-        return nodes, skipped, f"файл {path.name}"
-
-    if not url and refresh:
-        url = _read_cached_url(home)
-        if not url:
-            raise SubscriptionError("нечего обновлять: сначала укажите ссылку на подписку")
-
-    if url:
-        body = subscription.fetch(url)
-        _cache_body(home, body, url)
-        nodes, skipped = subscription.parse_links(body)
-        return nodes, skipped, _host_of(url)
-
-    cached = home / SUB_FILE
-    if cached.exists():
-        body = cached.read_text(encoding="utf-8", errors="replace")
-        nodes, skipped = subscription.parse_links(body)
-        host = _host_of(_read_cached_url(home))
-        return nodes, skipped, f"кэш{f' · {host}' if host else ''}"
-
-    raise SubscriptionError(
-        "подписка не найдена. Укажите ссылку, например:\n"
-        f"    {PROGRAM} up https://sub.example.com/XXXXXX"
-    )
+    registered = []
+    for location in locations:
+        registered.append(sources.add_source(home, location))
+    return registered
 
 
 def _parse_auth(raw: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
@@ -169,6 +118,10 @@ def _endpoint_payload(rendered: config.Rendered, source: str) -> Dict[str, objec
                 "scheme": node.scheme if node else "",
                 "transport": node.transport if node else "",
                 "sni": (node.sni if node else "") or "",
+                "source": (node.origin if node else "") or "",
+                "source_id": (node.origin_id if node else "") or "",
+                "sources": node.source_names if node else [],
+                "source_ids": node.source_ids if node else [],
                 "outbound": endpoint.outbound or "auto",
             }
         )
@@ -186,6 +139,8 @@ def _read_plan(home: Path) -> List[dict]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
+    if not isinstance(payload, dict):
+        return []
     endpoints = payload.get("endpoints")
     return [item for item in endpoints if isinstance(item, dict)] if isinstance(endpoints, list) else []
 
@@ -199,11 +154,41 @@ def _plan_ports(home: Path) -> List[int]:
     return sorted(set(ports))
 
 
+def _config_network(home: Path) -> Tuple[List[int], str]:
+    """Read actual listener ports/address from the generated Xray config."""
+    try:
+        payload = json.loads((home / CONFIG_FILE).read_text(encoding="utf-8"))
+        inbounds = payload.get("inbounds", [])
+        ports = sorted({int(item["port"]) for item in inbounds if int(item["port"]) > 0})
+        listen = str(inbounds[0].get("listen") or "127.0.0.1") if inbounds else "127.0.0.1"
+        return ports, listen
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return [], "127.0.0.1"
+
+
+def _filter_plan(plan: List[dict], selector: str, include_auto: bool = False) -> List[dict]:
+    """Select endpoints belonging to a source name/id (case-insensitive)."""
+    folded = selector.casefold().strip()
+    selected = []
+    for item in plan:
+        names = [str(item.get("source", ""))] + [str(value) for value in item.get("sources", [])]
+        source_ids = [str(item.get("source_id", ""))] + [str(value) for value in item.get("source_ids", [])]
+        if (include_auto and item.get("role") == "auto") or folded in {
+            value.casefold() for value in names + source_ids
+        }:
+            selected.append(item)
+    if not selected:
+        raise SubscriptionError(f"для источника «{selector}» нет узлов. Список: {PROGRAM} sources")
+    return selected
+
+
 def _config_credentials(home: Path) -> Tuple[Optional[str], Optional[str]]:
     """Read SOCKS5 credentials back from the generated config."""
     try:
         payload = json.loads((home / CONFIG_FILE).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(payload, dict):
         return None, None
     for inbound in payload.get("inbounds", []):
         accounts = (inbound.get("settings") or {}).get("accounts") or []
@@ -213,7 +198,7 @@ def _config_credentials(home: Path) -> Tuple[Optional[str], Optional[str]]:
 
 
 # ------------------------------------------------------------------ rendering
-def _print_endpoints(rendered: config.Rendered, home: Path) -> None:
+def _print_endpoints(rendered: config.Rendered) -> None:
     rows = []
     for endpoint in rendered.endpoints:
         node = endpoint.node
@@ -221,26 +206,30 @@ def _print_endpoints(rendered: config.Rendered, home: Path) -> None:
             rows.append(
                 [
                     str(endpoint.port),
-                    ui.paint("auto", "bcyan"),
-                    ui.paint("самый быстрый из узлов", "grey"),
+                    ui.paint("все", "bcyan"),
+                    ui.paint("auto · лучший узел", "bcyan"),
                     "—",
-                    "—",
+                    "балансировщик",
                 ]
             )
         elif node is not None:
             rows.append(
                 [
                     str(endpoint.port),
+                    ui.truncate(node.origin_label or "—", 18),
                     ui.truncate(node.label, 30),
                     node.server,
                     node.transport,
-                    node.sni or "—",
                 ]
             )
-    ui.table(["порт", "узел", "сервер", "транспорт", "SNI"], rows, aligns=["right", "left", "left", "left", "left"])
+    ui.table(
+        ["порт", "источник", "узел", "сервер", "транспорт"],
+        rows,
+        aligns=["right", "left", "left", "left", "left"],
+    )
 
 
-def _print_probe_results(results: Sequence[probe.ProbeResult]) -> None:
+def _print_probe_results(results: Sequence[probe.ProbeResult], verbose: bool = False) -> None:
     rows = []
     for result in results:
         if result.ok:
@@ -253,7 +242,8 @@ def _print_probe_results(results: Sequence[probe.ProbeResult]) -> None:
                 ]
             )
         else:
-            rows.append([str(result.port), ui.paint("недоступен", "red"), ui.truncate(result.error, 40), "—"])
+            error = result.error if verbose else probe.friendly_error(result.error)
+            rows.append([str(result.port), ui.paint("недоступен", "red"), ui.truncate(error, 46), "—"])
     ui.table(["порт", "выходной IP", "страна", "задержка"], rows, aligns=["right", "left", "left", "right"])
 
 
@@ -268,9 +258,8 @@ def _print_usage(rendered: config.Rendered, options: config.Options) -> None:
         ui.line("из сети", f"{options.listen}:{span}", label_width=8)
 
     if options.username:
-        credentials = f"{options.username}:{options.password}@"
-        ui.hint(f"curl --socks5 {credentials}127.0.0.1:{first} https://ifconfig.me")
-        ui.hint(f"браузер: 127.0.0.1:{first} · логин {options.username} · пароль {options.password}")
+        ui.hint(f"curl --socks5 {options.username}:ВАШ_ПАРОЛЬ@127.0.0.1:{first} https://ifconfig.me")
+        ui.hint(f"браузер: 127.0.0.1:{first} · логин {options.username} · пароль из --auth")
     else:
         ui.hint(f"curl --socks5-hostname 127.0.0.1:{first} https://ifconfig.me")
         ui.hint(f"браузер/Telegram: socks5h://127.0.0.1:{first} (DNS — через прокси)")
@@ -278,7 +267,108 @@ def _print_usage(rendered: config.Rendered, options: config.Options) -> None:
 
 def _print_hints() -> None:
     ui.blank()
-    ui.line("дальше", f"{PROGRAM} status · {PROGRAM} test · {PROGRAM} down", label_width=8)
+    ui.line("дальше", f"{PROGRAM} add <url> · {PROGRAM} sources · {PROGRAM} test · {PROGRAM} down", label_width=8)
+
+
+def _source_json(source: sources.Source) -> dict:
+    """Public source metadata without subscription tokens or proxy UUIDs."""
+    return {
+        "id": source.id,
+        "name": source.name,
+        "kind": source.kind,
+        "location": source.display_location,
+        "nodes": source.node_count,
+        "added_at": source.added_at,
+        "updated_at": source.updated_at,
+    }
+
+
+def cmd_add(args) -> int:
+    home = prepare_home(args)
+    ui.banner(__version__)
+    ui.blank()
+
+    if args.name and len(args.locations) > 1:
+        raise SubscriptionError("--name можно использовать только при добавлении одного источника")
+
+    succeeded = 0
+    for location in args.locations:
+        try:
+            source, created = sources.add_source(home, location, name=args.name or "")
+        except Xray2SocksError as exc:
+            ui.fail(str(exc))
+            continue
+        succeeded += 1
+        action = "добавлен" if created else "уже существует"
+        ui.ok(f"{action}: {source.name} · {source.node_count} узл. · {source.type_label}")
+
+    if succeeded:
+        total = len(sources.load_sources(home))
+        ui.blank()
+        ui.line("всего", f"{total} источник(ов)")
+        ui.hint(f"запустить все: {PROGRAM} up --refresh")
+        return 0
+    return 1
+
+
+def cmd_sources(args) -> int:
+    home = prepare_home(args, create=False)
+    saved = sources.load_sources(home)
+
+    if getattr(args, "json", False):
+        print(json.dumps([_source_json(source) for source in saved], ensure_ascii=False, indent=2))
+        return 0
+
+    ui.banner(__version__)
+    ui.blank()
+    if not saved:
+        ui.warn("источники не добавлены")
+        ui.hint(f"{PROGRAM} add <url|файл|vless://…>")
+        return 1
+
+    rows = []
+    for index, source in enumerate(saved, start=1):
+        updated = time.strftime("%d.%m %H:%M", time.localtime(source.updated_at)) if source.updated_at else "—"
+        rows.append(
+            [
+                str(index),
+                source.id,
+                ui.truncate(source.name, 26),
+                source.type_label,
+                str(source.node_count),
+                ui.truncate(source.display_location, 34),
+                updated,
+            ]
+        )
+    ui.table(
+        ["#", "id", "имя", "тип", "узлов", "адрес", "обновлён"],
+        rows,
+        aligns=["right", "left", "left", "left", "right", "left", "left"],
+    )
+    ui.blank()
+    ui.hint(f"удалить: {PROGRAM} remove <id|имя|#> · запустить все: {PROGRAM} up --refresh")
+    return 0
+
+
+def cmd_remove(args) -> int:
+    home = prepare_home(args, create=False)
+    ui.banner(__version__)
+    ui.blank()
+
+    if args.all:
+        count = sources.clear_sources(home)
+        ui.ok(f"удалено источников: {count}")
+    else:
+        if not args.identifier:
+            raise SubscriptionError("укажите id/имя источника или --all")
+        source = sources.remove_source(home, args.identifier)
+        ui.ok(f"удалён: {source.name} ({source.id})")
+
+    remaining = len(sources.load_sources(home))
+    ui.line("осталось", f"{remaining} источник(ов)")
+    if runner.running_state(home):
+        ui.hint(f"применить к работающему прокси: {PROGRAM} up")
+    return 0
 
 
 # ------------------------------------------------------------------ the verbs
@@ -287,11 +377,36 @@ def cmd_up(args) -> int:
     ui.banner(__version__)
     ui.blank()
 
-    nodes, skipped, source = _load_nodes(args, home)
-    ui.line("подписка", f"{len(nodes)} узл. · {source}")
+    for source, created in _register_up_sources(args, home):
+        action = "добавлен" if created else "уже есть"
+        ui.line(action, f"{source.name} · {source.node_count} узл. · {source.display_location}")
 
-    if skipped:
-        ui.warn(f"пропущено неподдерживаемых ссылок: {len(skipped)}")
+    collection = sources.load_collection(home, refresh=args.refresh)
+    nodes = collection.nodes
+    ui.line(
+        "источники",
+        f"{collection.healthy_sources}/{collection.source_count} · {len(nodes)} уникальных узл.",
+    )
+    if collection.duplicates:
+        ui.line("дедупликация", f"убрано повторов: {collection.duplicates}")
+    if collection.skipped_links:
+        ui.warn(f"пропущено неподдерживаемых ссылок: {collection.skipped_links}")
+
+    for report in collection.reports:
+        if report.error:
+            suffix = " — используется сохранённый кэш" if report.nodes else ""
+            ui.warn(f"{report.source.name}: {report.error}{suffix}")
+
+    if collection.source_count > 1:
+        ui.blank()
+        ui.table(
+            ["источник", "тип", "узлов", "статус"],
+            [
+                [report.source.name, report.source.type_label, str(report.nodes), report.status]
+                for report in collection.reports
+            ],
+            aligns=["left", "left", "right", "left"],
+        )
 
     username, password = _parse_auth(getattr(args, "auth", None))
     listen = _resolve_listen(args)
@@ -321,6 +436,7 @@ def cmd_up(args) -> int:
         return 0
 
     config_path = rendered.write(home / CONFIG_FILE)
+    ui.blank()
     ui.line("конфиг", str(config_path))
 
     progress = ui.Progress("xray")
@@ -356,10 +472,10 @@ def cmd_up(args) -> int:
         "прокси",
         f"{ui.paint('запущен', 'green')} · pid {state.pid} · {len(rendered.ports)} порт(ов)",
     )
-    _write_plan(home, rendered, source)
+    _write_plan(home, rendered, collection.description)
 
     ui.blank()
-    _print_endpoints(rendered, home)
+    _print_endpoints(rendered)
 
     if args.no_test:
         _print_usage(rendered, options)
@@ -370,8 +486,10 @@ def cmd_up(args) -> int:
     ui.rule("проверка выходного IP")
     results = probe.measure_many(
         [endpoint.port for endpoint in rendered.endpoints],
+        timeout=args.timeout,
+        proxy_host=runner.probe_host(options.listen),
         auth=(username, password),
-        with_geo=True,
+        with_geo=not args.no_geo,
     )
     _print_probe_results(results)
 
@@ -415,12 +533,14 @@ def cmd_restart(args) -> int:
     if state:
         runner.stop(home)
 
-    core_info = core.resolve(home, explicit=state.core if state else None, auto_install=True)
-    ports = _plan_ports(home) or (state.ports if state else [])
+    core_path = state.core if state and Path(state.core).exists() else None
+    core_info = core.resolve(home, explicit=core_path, auto_install=True)
+    config_ports, config_listen = _config_network(home)
+    ports = config_ports or _plan_ports(home) or (state.ports if state else [])
     if not ports:
         raise ProcessError("неизвестны порты — запустите: " + PROGRAM + " up")
 
-    listen = state.listen if state else "127.0.0.1"
+    listen = config_listen or (state.listen if state else "127.0.0.1")
     new_state = runner.start(core_info.path, config_path, home, ports, listen=listen, version=core_info.version)
     ui.line("ядро", core_info.display)
     ui.ok(f"перезапущен · pid {new_state.pid} · порты {', '.join(str(port) for port in ports)}")
@@ -470,12 +590,13 @@ def cmd_list(args) -> int:
     plan = _read_plan(home)
 
     if not plan:
-        cached = home / SUB_FILE
-        if not cached.exists():
-            raise SubscriptionError(f"нет данных. Запустите: {PROGRAM} up <url>")
-        nodes, _, _ = _load_nodes(argparse.Namespace(url=None, sub_file=None, refresh=False), home)
-        rendered = config.build(nodes, config.Options())
-        plan = _endpoint_payload(rendered, "кэш")["endpoints"]  # type: ignore[assignment]
+        collection = sources.load_collection(home, refresh=False)
+        rendered = config.build(collection.nodes, config.Options())
+        plan = _endpoint_payload(rendered, collection.description)["endpoints"]  # type: ignore[assignment]
+
+    selector = getattr(args, "source", "")
+    if selector:
+        plan = _filter_plan(plan, selector)
 
     if getattr(args, "json", False):
         print(json.dumps(plan, indent=2, ensure_ascii=False))
@@ -488,29 +609,48 @@ def cmd_list(args) -> int:
         label = str(item.get("label", ""))
         if item.get("role") == "auto":
             label = ui.paint("auto", "bcyan")
+        source_label = str(item.get("source", "")) or ("все" if item.get("role") == "auto" else "—")
+        source_count = len(item.get("sources", []))
+        if source_count > 1:
+            source_label += f" +{source_count - 1}"
         rows.append(
             [
                 str(index),
                 str(item.get("port", "")),
-                ui.truncate(label, 34),
+                ui.truncate(label, 30),
+                ui.truncate(source_label, 18),
                 str(item.get("server", "")) or "—",
                 str(item.get("transport", "")) or "—",
             ]
         )
-    ui.table(["#", "порт", "узел", "сервер", "транспорт"], rows, aligns=["right", "right", "left", "left", "left"])
+    ui.table(
+        ["#", "порт", "узел", "источник", "сервер", "транспорт"],
+        rows,
+        aligns=["right", "right", "left", "left", "left", "left"],
+    )
     ui.blank()
-    ui.hint(f"SOCKS5: 127.0.0.1:{plan[0].get('port')} — «auto», остальные порты — конкретные узлы")
+    if selector:
+        ui.hint(f"показан источник: {selector} · полный список: {PROGRAM} list")
+    else:
+        ui.hint(f"SOCKS5: 127.0.0.1:{plan[0].get('port')} — «auto», остальные порты — конкретные узлы")
     return 0
 
 
 def cmd_test(args) -> int:
     home = prepare_home(args, create=False)
+    state = runner.running_state(home)
+    config_ports, config_listen = _config_network(home)
+    listen = config_listen if config_ports else (state.listen if state else "127.0.0.1")
+
     ports = list(getattr(args, "port", None) or [])
     if not ports:
-        ports = _plan_ports(home)
+        plan = _read_plan(home)
+        selector = getattr(args, "source", "")
+        if selector:
+            plan = _filter_plan(plan, selector)
+        ports = [int(item["port"]) for item in plan if isinstance(item.get("port"), int)]
     if not ports:
-        state = runner.running_state(home)
-        ports = state.ports if state else [config.DEFAULT_AUTO_PORT]
+        ports = config_ports or (state.ports if state else [config.DEFAULT_AUTO_PORT])
 
     username, password = _parse_auth(os.environ.get("XRAY2SOCKS_AUTH"))
     if username is None:
@@ -520,6 +660,7 @@ def cmd_test(args) -> int:
     results = probe.measure_many(
         ports,
         timeout=timeout,
+        proxy_host=runner.probe_host(listen),
         auth=(username, password),
         with_geo=not getattr(args, "no_geo", False),
     )
@@ -530,7 +671,7 @@ def cmd_test(args) -> int:
         if not getattr(args, "quiet", False):
             ui.banner(__version__)
             ui.blank()
-        _print_probe_results(results)
+        _print_probe_results(results, verbose=bool(getattr(args, "verbose", False)))
 
     return 0 if any(result.ok for result in results) else 1
 
@@ -613,8 +754,8 @@ def build_parser() -> argparse.ArgumentParser:
         "подтянуть подписку, собрать конфиг и запустить SOCKS5",
         cmd_up,
     )
-    up.add_argument("url", nargs="?", help="ссылка на подписку (http/https/file)")
-    up.add_argument("--sub-file", metavar="PATH", help="файл со ссылками вместо подписки")
+    up.add_argument("urls", nargs="*", metavar="URL", help="одна или несколько подписков/файлов/ссылок — добавятся в коллекцию")
+    up.add_argument("--sub-file", metavar="PATH", action="append", help="файл со ссылками (можно несколько раз)")
     up.add_argument("--listen", metavar="ADDR", default=os.environ.get("XRAY2SOCKS_LISTEN", "127.0.0.1"),
                     help="адрес прослушивания (по умолчанию 127.0.0.1)")
     up.add_argument("--allow-lan", action="store_true", help="слушать 0.0.0.0 (нужен --auth!)")
@@ -632,9 +773,22 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--access-log", action="store_true", help="писать access.log")
     up.add_argument("--core", metavar="PATH", help="путь к своему бинарнику Xray")
     up.add_argument("--core-version", metavar="VER", help="скачать конкретную версию Xray")
-    up.add_argument("--refresh", action="store_true", help="перекачать сохранённую подписку")
+    up.add_argument("--refresh", action="store_true", help="перекачать все сохранённые подписки")
     up.add_argument("--no-test", action="store_true", help="не проверять выходной IP")
+    up.add_argument("--no-geo", action="store_true", help="не запрашивать геоданные при проверке")
+    up.add_argument("--timeout", type=float, default=12.0, help="таймаут проверки каждого порта")
     up.add_argument("--dry-run", action="store_true", help="только напечатать конфиг")
+
+    adding = add("add", ["add-source"], "добавить одну или несколько подписок/файлов/ссылок", cmd_add)
+    adding.add_argument("locations", nargs="+", metavar="SOURCE", help="URL, путь к файлу или vless/vmess/trojan-ссылка")
+    adding.add_argument("--name", metavar="NAME", help="понятное имя (только для одного источника)")
+
+    listing_sources = add("sources", ["configs"], "показать сохранённые источники", cmd_sources)
+    listing_sources.add_argument("--json", action="store_true", help="машиночитаемый вывод без секретов")
+
+    removing = add("remove", ["rm", "delete"], "удалить источник из коллекции", cmd_remove)
+    removing.add_argument("identifier", nargs="?", help="id, имя или номер из `sources`")
+    removing.add_argument("--all", action="store_true", help="удалить все источники")
 
     down = add("down", ["stop"], "остановить прокси", cmd_down)
     down.add_argument("-n", "--lines", type=int, default=0, help=argparse.SUPPRESS)
@@ -646,12 +800,15 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--logs", action="store_true", help="показать хвост error.log")
 
     listing = add("list", ["ls"], "показать узлы и их локальные порты", cmd_list)
+    listing.add_argument("--source", metavar="NAME", help="только узлы указанного источника")
     listing.add_argument("--json", action="store_true", help="машиночитаемый вывод")
 
     testing = add("test", ["check"], "проверить выходной IP на портах", cmd_test)
     testing.add_argument("--port", type=int, action="append", help="порт (можно несколько раз)")
+    testing.add_argument("--source", metavar="NAME", help="проверить порты указанного источника")
     testing.add_argument("--timeout", type=float, default=12.0, help="таймаут проверки, секунды")
     testing.add_argument("--no-geo", action="store_true", help="не запрашивать геоданные")
+    testing.add_argument("--verbose", action="store_true", help="полные тексты ошибок")
     testing.add_argument("--json", action="store_true", help="машиночитаемый вывод")
 
     cfg = add("config", ["cfg"], "путь к сгенерированному конфигу", cmd_config)

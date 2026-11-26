@@ -8,7 +8,6 @@ import os
 import signal
 import socket
 import subprocess
-import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -43,10 +42,17 @@ class State:
 
 
 # ------------------------------------------------------------------- pid utils
-def _windows_alive(pid: int) -> bool:
+def _windows_kernel32():
     import ctypes
 
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    # A HANDLE is 64-bit on 64-bit Windows; the default c_int restype truncates it.
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    return kernel32, ctypes
+
+
+def _windows_alive(pid: int) -> bool:
+    kernel32, ctypes = _windows_kernel32()
     handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
         return False
@@ -57,6 +63,64 @@ def _windows_alive(pid: int) -> bool:
         return code.value == STILL_ACTIVE
     finally:
         kernel32.CloseHandle(handle)
+
+
+def _windows_image(pid: int) -> str:
+    kernel32, ctypes = _windows_kernel32()
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        size = ctypes.c_ulong(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return ""
+        return buffer.value
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_image(pid: int) -> str:
+    """Best-effort executable path, used to protect against PID reuse."""
+    if not pid_alive(pid):
+        return ""
+    if os.name == "nt":
+        try:
+            return _windows_image(pid)
+        except Exception:  # pragma: no cover - unusual Windows sandbox
+            return ""
+
+    with contextlib.suppress(OSError):
+        return str(Path(f"/proc/{pid}/exe").resolve(strict=True))
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    return ""
+
+
+def process_matches(state: State) -> bool:
+    """Check both liveness and identity before showing or killing a PID."""
+    if not pid_alive(state.pid):
+        return False
+    if not state.core:  # state written by an old/third-party version
+        return True
+    image = process_image(state.pid)
+    if not image:
+        # Never taskkill an unidentified process: its PID may have been reused.
+        return False
+
+    expected = os.path.normcase(os.path.abspath(state.core))
+    actual = os.path.normcase(os.path.abspath(image)) if os.path.isabs(image) else image
+    if os.path.isabs(image):
+        return actual == expected
+    return os.path.basename(image).casefold() == os.path.basename(state.core).casefold()
 
 
 def pid_alive(pid: int) -> bool:
@@ -78,10 +142,18 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def probe_host(listen: str) -> str:
+    """Address the CLI should connect to for a listener's health check."""
+    if listen in ("0.0.0.0", ""):
+        return "127.0.0.1"
+    if listen in ("::", "::1"):
+        return "::1"
+    return listen
+
+
 def port_open(host: str, port: int, timeout: float = 0.3) -> bool:
-    probe_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     try:
-        with socket.create_connection((probe_host, int(port)), timeout=timeout):
+        with socket.create_connection((probe_host(host), int(port)), timeout=timeout):
             return True
     except OSError:
         return False
@@ -130,7 +202,7 @@ def running_state(data_dir: Path) -> Optional[State]:
     state = load_state(data_dir)
     if state is None:
         return None
-    if pid_alive(state.pid):
+    if process_matches(state):
         return state
     return None
 
@@ -143,6 +215,8 @@ def check_config(core: Path, config: Path) -> tuple:
             [str(core), "run", "-test", "-c", str(config)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -164,6 +238,8 @@ def start(
     timeout: float = 20.0,
 ) -> State:
     """Spawn Xray detached and wait until its SOCKS5 ports accept connections."""
+    if not ports:
+        raise ProcessError("не указаны порты для запуска Xray")
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -194,18 +270,30 @@ def start(
         listen=listen,
     )
 
-    if wait:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                raise ProcessError(_startup_error(data_dir, process.returncode))
-            if all(port_open(listen, port) for port in state.ports):
-                break
-            time.sleep(0.15)
-        else:
-            raise ProcessError(_startup_error(data_dir, None, timeout))
+    try:
+        if wait:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise ProcessError(_startup_error(data_dir, process.returncode))
+                if all(port_open(listen, port) for port in state.ports):
+                    break
+                time.sleep(0.15)
+            else:
+                raise ProcessError(_startup_error(data_dir, None, timeout))
 
-    save_state(data_dir, state)
+        # save_state is inside the protected region too: a read-only data dir
+        # must not leave a healthy but unmanaged process behind.
+        save_state(data_dir, state)
+    except BaseException:
+        # Includes Ctrl-C while waiting for the listeners.
+        if process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.kill()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            process.wait(timeout=3)
+        raise
+
     return state
 
 
@@ -223,7 +311,8 @@ def stop(data_dir: Path, timeout: float = 6.0) -> bool:
     """Stop the recorded instance. Returns ``True`` when something was running."""
     data_dir = Path(data_dir)
     state = load_state(data_dir)
-    if state is None or not pid_alive(state.pid):
+    if state is None or not process_matches(state):
+        # Includes dead PIDs and live but unrelated processes after PID reuse.
         clear_state(data_dir)
         return False
 
@@ -250,6 +339,11 @@ def stop(data_dir: Path, timeout: float = 6.0) -> bool:
                 os.kill(pid, signal.SIGKILL)
         time.sleep(0.2)
 
+    if pid_alive(pid):
+        raise ProcessError(
+            f"не удалось остановить Xray PID {pid}. Проверьте права; состояние сохранено в {state_path(data_dir)}"
+        )
+
     clear_state(data_dir)
     return True
 
@@ -261,7 +355,3 @@ def tail_log(path: Path, lines: int = 20) -> List[str]:
     except OSError:
         return []
     return data.splitlines()[-lines:]
-
-
-def platform_hint() -> str:  # pragma: no cover - cosmetic
-    return {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, "Linux")

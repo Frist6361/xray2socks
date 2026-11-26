@@ -8,6 +8,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+import uuid as uuid_lib
 from typing import Dict, List, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -22,13 +23,28 @@ _WHITESPACE = re.compile(r"\s+")
 
 
 # --------------------------------------------------------------------- fetch
+def file_url_to_path(url: str) -> str:
+    """Convert ``file://`` URLs correctly on POSIX, Windows and UNC shares."""
+    parts = urlsplit(url)
+    if parts.scheme.casefold() != "file":
+        raise SubscriptionError(f"не file-URL: {url}")
+    # localhost is equivalent to an empty authority. Any other netloc denotes
+    # a UNC host and must be retained as //host/path.
+    path = parts.path if parts.netloc in ("", "localhost") else f"//{parts.netloc}{parts.path}"
+    return urllib.request.url2pathname(path)
+
+
 def fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     """Download a subscription.
 
-    Accepts ``http(s)://`` URLs as well as local paths and ``file://`` URLs.
+    Accepts ``http(s)://`` URLs, local paths, ``file://`` URLs and individual
+    ``vless://``/``vmess://``/``trojan://`` links.
     """
+    if re.match(r"^(?:vless|vmess|trojan)://", url.strip(), re.IGNORECASE):
+        return url.strip()
+
     if url.startswith("file://"):
-        url = url[7:]
+        url = file_url_to_path(url)
 
     if "://" not in url:
         try:
@@ -89,16 +105,39 @@ def _first(params: Dict[str, List[str]], key: str, default: str = "") -> str:
     return value if value else default
 
 
+def _valid_port(value, scheme: str) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise NodeError(f"некорректный порт в ссылке {scheme}: {value!r}") from exc
+    if not 1 <= port <= 65535:
+        raise NodeError(f"порт вне диапазона 1..65535 в ссылке {scheme}: {port}")
+    return port
+
+
+def _valid_uuid(value: str, scheme: str) -> str:
+    if not value:
+        raise NodeError(f"в ссылке {scheme} нет UUID")
+    try:
+        return str(uuid_lib.UUID(value))
+    except (ValueError, AttributeError) as exc:
+        raise NodeError(f"некорректный UUID в ссылке {scheme}") from exc
+
+
 def parse_link(link: str) -> Node:
     """Parse a single ``vless``/``vmess``/``trojan`` link."""
     link = link.strip()
     scheme = link.split("://", 1)[0].lower()
-    if scheme == "vless":
-        return _parse_vless(link)
-    if scheme == "vmess":
-        return _parse_vmess(link)
-    if scheme == "trojan":
-        return _parse_trojan(link)
+    try:
+        if scheme == "vless":
+            return _parse_vless(link)
+        if scheme == "vmess":
+            return _parse_vmess(link)
+        if scheme == "trojan":
+            return _parse_trojan(link)
+    except (ValueError, UnicodeError) as exc:
+        # urlsplit().port and IDNA conversion can fail on malformed user input.
+        raise NodeError(f"некорректная ссылка {scheme}://: {exc}") from exc
     raise NodeError(f"схема {scheme}:// не поддерживается")
 
 
@@ -111,13 +150,16 @@ def _parse_vless(link: str) -> Node:
     host = _first(params, "host")
     network = _first(params, "type", "tcp").lower()
     security = _first(params, "security", "none").lower()
+    mode = _first(params, "mode").lower()
+    port = _valid_port(parts.port if parts.port is not None else 443, "vless")
+    user_id = _valid_uuid(unquote(parts.username or ""), "vless")
 
     return Node(
         scheme="vless",
         address=parts.hostname,
-        port=parts.port or 443,
+        port=port,
         remark=unquote(parts.fragment),
-        uuid=unquote(parts.username or ""),
+        uuid=user_id,
         flow=_first(params, "flow"),
         encryption=_first(params, "encryption", "none"),
         network=network,
@@ -130,8 +172,8 @@ def _parse_vless(link: str) -> Node:
         path=_first(params, "path", "/"),
         host=host,
         service_name=_first(params, "serviceName"),
-        grpc_mode=_first(params, "mode", "gun").lower(),
-        xhttp_mode=_first(params, "mode", "auto").lower(),
+        grpc_mode=mode if network == "grpc" and mode else "gun",
+        xhttp_mode=mode if network == "xhttp" and mode else "auto",
         header_type=_first(params, "headerType", "none").lower(),
         alpn=[item for item in _first(params, "alpn").split(",") if item],
         allow_insecure=_first(params, "allowInsecure", "0").lower() in ("1", "true", "yes"),
@@ -154,10 +196,7 @@ def _parse_vmess(link: str) -> Node:
     if not address:
         raise NodeError("в vmess-конфиге нет адреса сервера")
 
-    try:
-        port = int(data.get("port") or 443)
-    except (TypeError, ValueError):
-        port = 443
+    port = _valid_port(data.get("port") or 443, "vmess")
 
     raw_tls = str(data.get("tls", "")).strip().lower()
     security = "tls" if raw_tls in ("tls", "reality", "xtls") else "none"
@@ -187,7 +226,7 @@ def _parse_vmess(link: str) -> Node:
         address=address,
         port=port,
         remark=str(data.get("ps", "") or ""),
-        uuid=str(data.get("id", "") or ""),
+        uuid=_valid_uuid(str(data.get("id", "") or ""), "vmess"),
         alter_id=alter_id,
         cipher=str(data.get("scy", "auto") or "auto"),
         network=network,
@@ -213,6 +252,8 @@ def _parse_trojan(link: str) -> Node:
 
     params = parse_qs(parts.query, keep_blank_values=True)
     host = _first(params, "host")
+    network = _first(params, "type", "tcp").lower()
+    mode = _first(params, "mode").lower()
     password = unquote(parts.username or "")
     if not password and parts.password:
         password = unquote(parts.password)
@@ -222,18 +263,23 @@ def _parse_trojan(link: str) -> Node:
     return Node(
         scheme="trojan",
         address=parts.hostname,
-        port=parts.port or 443,
+        port=_valid_port(parts.port if parts.port is not None else 443, "trojan"),
         remark=unquote(parts.fragment),
         password=password,
         flow=_first(params, "flow"),
-        network=_first(params, "type", "tcp").lower(),
+        network=network,
         security=_first(params, "security", "tls").lower(),
         sni=_first(params, "sni") or _first(params, "peer") or host or parts.hostname,
         fingerprint=_first(params, "fp", "chrome"),
+        public_key=_first(params, "pbk"),
+        short_id=_first(params, "sid"),
+        spider_x=_first(params, "spx", "/"),
         path=_first(params, "path", "/"),
         host=host,
         service_name=_first(params, "serviceName"),
-        grpc_mode=_first(params, "mode", "gun").lower(),
+        grpc_mode=mode if network == "grpc" and mode else "gun",
+        xhttp_mode=mode if network == "xhttp" and mode else "auto",
+        header_type=_first(params, "headerType", "none").lower(),
         alpn=[item for item in _first(params, "alpn").split(",") if item],
         allow_insecure=_first(params, "allowInsecure", "0").lower() in ("1", "true", "yes"),
         raw=link,

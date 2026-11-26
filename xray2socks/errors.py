@@ -11,6 +11,10 @@ class SubscriptionError(Xray2SocksError):
     """The subscription could not be downloaded or decoded."""
 
 
+class SourceError(SubscriptionError):
+    """A saved source collection could not be changed or read."""
+
+
 class NodeError(Xray2SocksError):
     """A proxy link could not be parsed."""
 

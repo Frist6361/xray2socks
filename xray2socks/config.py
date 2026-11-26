@@ -141,14 +141,22 @@ def plan_endpoints(nodes: Sequence[Node], options: Options) -> List[Endpoint]:
             Endpoint(port=int(options.auto_port), inbound="socks-auto", role="auto", host=options.listen)
         )
 
+    next_port = int(options.port_base)
+    used_ports = {endpoint.port for endpoint in endpoints}
     for index, node in enumerate(nodes, start=1):
         if not auto_enabled and options.auto and len(nodes) == 1:
             # Один узел: держим привычный порт «авто», балансировать нечего.
             port = int(options.auto_port)
         else:
-            port = int(options.port_base) + index - 1
-        if auto_enabled and port == int(options.auto_port):
-            port = int(options.auto_port) + index
+            # Пропускаем порт балансировщика и любые уже выделенные порты.
+            # Это сохраняет непрерывную нумерацию и не создаёт скрытых коллизий.
+            while next_port in used_ports:
+                next_port += 1
+            if next_port > 65535:
+                raise NodeError("не хватает свободных локальных портов, уменьшите port-base")
+            port = next_port
+            next_port += 1
+        used_ports.add(port)
         endpoints.append(
             Endpoint(
                 port=port,

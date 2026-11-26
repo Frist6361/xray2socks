@@ -183,3 +183,69 @@ def test_parse_links_deduplicates():
 def test_parse_links_empty_subscription():
     with pytest.raises(SubscriptionError):
         subscription.parse_links(base64.b64encode(b"# nothing here\n").decode())
+
+
+# --------------------------------------------------------------- validation
+@pytest.mark.parametrize("port", ["0", "-1", "65536", "not-a-port"])
+def test_vless_rejects_bad_ports(port):
+    with pytest.raises(NodeError):
+        subscription.parse_link(f"vless://{UUID}@203.0.113.10:{port}")
+
+
+def test_vless_requires_valid_uuid():
+    with pytest.raises(NodeError):
+        subscription.parse_link("vless://@203.0.113.10:443")
+    with pytest.raises(NodeError):
+        subscription.parse_link("vless://not-a-uuid@203.0.113.10:443")
+
+
+@pytest.mark.parametrize("port", ["-1", "70000", "broken"])
+def test_vmess_rejects_bad_ports(port):
+    payload = dict(VMESS_PAYLOAD, port=port)
+    encoded = "vmess://" + base64.b64encode(json.dumps(payload).encode()).decode()
+    with pytest.raises(NodeError):
+        subscription.parse_link(encoded)
+
+
+def test_vmess_requires_uuid():
+    payload = dict(VMESS_PAYLOAD, id="")
+    encoded = "vmess://" + base64.b64encode(json.dumps(payload).encode()).decode()
+    with pytest.raises(NodeError):
+        subscription.parse_link(encoded)
+
+
+def test_bad_link_is_skipped_without_hiding_good_nodes():
+    body = make_subscription(f"vless://{UUID}@203.0.113.10:0", VLESS_REALITY)
+    nodes, skipped = subscription.parse_links(body)
+
+    assert len(nodes) == 1
+    assert len(skipped) == 1
+
+
+# ------------------------------------------------------------- new transports
+def test_trojan_reality_xhttp_roundtrip():
+    link = (
+        "trojan://s3cret@198.51.100.9:443?security=reality&sni=cdn.example.com"
+        f"&pbk={PUBLIC_KEY}&sid=ab12cd34&spx=%2F&type=xhttp&mode=packet-up&path=%2Fxhttp"
+    )
+    outbound = subscription.parse_link(link).outbound("node")
+    stream = outbound["streamSettings"]
+
+    assert stream["network"] == "xhttp"
+    assert stream["xhttpSettings"]["mode"] == "packet-up"
+    assert stream["xhttpSettings"]["path"] == "/xhttp"
+    assert stream["realitySettings"]["publicKey"] == PUBLIC_KEY
+    assert stream["realitySettings"]["shortId"] == "ab12cd34"
+
+
+def test_vless_xhttp_mode_is_not_grpc_mode():
+    link = f"vless://{UUID}@203.0.113.10:443?type=xhttp&mode=stream-one&security=tls"
+    node = subscription.parse_link(link)
+
+    assert node.xhttp_mode == "stream-one"
+    assert node.grpc_mode == "gun"
+    assert node.outbound("x")["streamSettings"]["xhttpSettings"]["mode"] == "stream-one"
+
+
+def test_fetch_accepts_individual_link():
+    assert subscription.fetch(VLESS_REALITY) == VLESS_REALITY
