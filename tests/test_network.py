@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import re
 
 import pytest
 
@@ -48,7 +49,8 @@ def test_direct_fetch_uses_selected_user_agent(monkeypatch, profile):
     )
 
     assert body == LINK
-    assert captured["request"].get_header("User-agent") == profile
+    expected = subscription.USER_AGENT_PROFILES[profile]
+    assert captured["request"].get_header("User-agent") == expected
 
 
 def test_default_user_agent_is_happ(monkeypatch):
@@ -60,7 +62,7 @@ def test_default_user_agent_is_happ(monkeypatch):
 
     monkeypatch.setattr(subscription.urllib.request, "urlopen", fake_urlopen)
     subscription.fetch("https://example.com/sub")
-    assert captured["ua"] == "happ"
+    assert captured["ua"] == "Happ/1.0.0 (Android)"
 
 
 def test_warp_fetch_follows_redirect_and_decompresses(monkeypatch):
@@ -113,7 +115,7 @@ def test_native_fetch_uses_interface_and_user_agent(monkeypatch):
     options = subscription.FetchOptions(user_agent="incy", warp_interface="warp")
 
     assert subscription.fetch("https://example.com/sub", options=options) == LINK
-    assert captured["user_agent"] == "incy"
+    assert captured["user_agent"] == "INCY/1.0.0/Android"
     assert captured["interface"] == "warp"
 
 
@@ -130,6 +132,38 @@ def test_fetch_options_validation():
         subscription.FetchOptions(user_agent="unknown").validate()
     with pytest.raises(SubscriptionError):
         subscription.FetchOptions(warp_host="127.0.0.1", warp_port=70000).validate()
+
+
+def test_generated_hwid_is_random_incy_uuid_without_platform_data():
+    first = subscription.generate_hwid()
+    second = subscription.generate_hwid()
+
+    pattern = r"[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}"
+    assert re.fullmatch(pattern, first)
+    assert re.fullmatch(pattern, second)
+    assert first != second
+
+
+def test_spoofed_hwid_headers_are_passed_through_warp(monkeypatch):
+    hwid = subscription.generate_hwid()
+    captured = {}
+
+    def fake_request(proxy_port, host, path, **kwargs):
+        captured.update(kwargs)
+        return 200, {}, LINK.encode()
+
+    monkeypatch.setattr(probe, "http_request", fake_request)
+    options = subscription.FetchOptions(user_agent="incy", warp_host="127.0.0.1", hwid=hwid)
+    body = subscription.fetch("https://example.com/sub", options=options)
+
+    assert body == LINK
+    assert captured["user_agent"] == "INCY/1.0.0/Android"
+    headers = captured["extra_headers"]
+    assert headers["x-hwid"] == hwid
+    assert headers["X-Device-ID"] == hwid
+    assert headers["x-device-os"] == "Android"
+    assert headers["x-device-model"] == "Pixel 7"
+    assert "Windows" not in str(headers)
 
 
 def test_geo_lookup_can_use_same_proxy(monkeypatch):

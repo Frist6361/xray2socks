@@ -7,6 +7,10 @@ subscription*.txt
 sources.json
 sources.json.tmp
 sources/
+hwid
+wgcf-account.toml
+wgcf-profile.conf
+warp-bootstrap/
 config.json
 plan.json
 state.json

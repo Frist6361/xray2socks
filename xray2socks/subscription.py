@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import binascii
 import gzip
+import hashlib
 import json
+import os
 import re
 import time
 import urllib.error
@@ -21,8 +23,8 @@ from .models import Node, sort_nodes
 
 USER_AGENT = f"xray2socks/{__version__} (+https://github.com/)"
 USER_AGENT_PROFILES = {
-    "happ": "happ",
-    "incy": "incy",
+    "happ": "Happ/1.0.0 (Android)",
+    "incy": "INCY/1.0.0/Android",
     "koalaclash": "koalaclash",
     "xray2socks": USER_AGENT,
 }
@@ -40,6 +42,7 @@ class FetchOptions:
     warp_host: str = ""
     warp_port: int = DEFAULT_WARP_PORT
     warp_interface: str = ""
+    hwid: str = ""
 
     @property
     def warp_enabled(self) -> bool:
@@ -53,6 +56,23 @@ class FetchOptions:
     def resolved_user_agent(self) -> str:
         return USER_AGENT_PROFILES.get(self.user_agent, self.user_agent)
 
+    @property
+    def request_headers(self) -> Dict[str, str]:
+        if not self.hwid:
+            return {}
+        # Фиксированная вымышленная легенда, не данные текущего устройства.
+        return {
+            "x-hwid": self.hwid,
+            "X-Device-ID": self.hwid,
+            "x-device-os": "Android",
+            "x-ver-os": "14",
+            "x-device-model": "Pixel 7",
+            "x-client": "INCY",
+            "x-app-version": "1.0.0",
+            "x-device-locale": "ru-RU",
+            "Accept-Language": "ru-RU",
+        }
+
     def validate(self) -> None:
         if self.user_agent not in USER_AGENT_PROFILES:
             raise SubscriptionError(f"неизвестный User-Agent: {self.user_agent}")
@@ -62,6 +82,19 @@ class FetchOptions:
             raise SubscriptionError("выберите только один первый hop: --warp или --warp-native")
         if self.native_enabled and not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", self.warp_interface):
             raise SubscriptionError(f"некорректное имя WARP-интерфейса: {self.warp_interface}")
+        if self.hwid and not re.fullmatch(r"[a-zA-Z0-9=-]{10,64}", self.hwid):
+            raise SubscriptionError("HWID должен содержать 10–64 символа: латинские буквы, цифры, '=' или '-'")
+
+
+def generate_hwid() -> str:
+    """Generate a fresh Incy-compatible UUID without reading host hardware data."""
+    seed = f"{uuid_lib.uuid4()}|{os.urandom(16).hex()}|xray2socks"
+    device_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(("incy_hwid_" + device_id).encode("utf-8")).digest()
+    raw = bytearray(digest[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40  # UUID v4, как в примерах Incy
+    raw[8] = (raw[8] & 0x3F) | 0x80  # RFC 4122 variant
+    return str(uuid_lib.UUID(bytes=bytes(raw))).upper()
 
 _WHITESPACE = re.compile(r"\s+")
 
@@ -96,6 +129,7 @@ def _fetch_via_warp(url: str, options: FetchOptions, timeout: float) -> str:
                 tls=parts.scheme == "https",
                 user_agent=options.resolved_user_agent,
                 destination_port=destination_port,
+                extra_headers=options.request_headers,
             )
         except probe.ProbeError as exc:
             raise SubscriptionError(f"запрос подписки через WARP не удался: {exc}") from exc
@@ -153,6 +187,15 @@ def fetch(url: str, timeout: float = DEFAULT_TIMEOUT, options: Optional[FetchOpt
     if options and options.native_enabled and url.startswith(("http://", "https://")):
         from . import warp_native
 
+        optional_headers = options.request_headers
+        if optional_headers:
+            return warp_native.fetch(
+                url,
+                options.resolved_user_agent,
+                interface=options.warp_interface,
+                timeout=timeout,
+                headers=optional_headers,
+            )
         return warp_native.fetch(
             url,
             options.resolved_user_agent,
@@ -171,7 +214,10 @@ def fetch(url: str, timeout: float = DEFAULT_TIMEOUT, options: Optional[FetchOpt
             raise SubscriptionError(f"не удалось прочитать {url}: {exc}") from exc
 
     user_agent = options.resolved_user_agent if options else USER_AGENT_PROFILES[DEFAULT_USER_AGENT]
-    request = urllib.request.Request(url, headers={"User-Agent": user_agent, "Accept": "*/*"})
+    headers = {"User-Agent": user_agent, "Accept": "*/*"}
+    if options:
+        headers.update(options.request_headers)
+    request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             charset = response.headers.get_content_charset() or "utf-8"
@@ -200,10 +246,15 @@ def decode(text: str) -> str:
     if not cleaned:
         raise SubscriptionError("подписка пуста")
 
+    if cleaned.startswith(("{", "[")):
+        return cleaned
+
     if "://" in cleaned:
         return cleaned
 
     decoded = _b64decode(cleaned).decode("utf-8", "replace").strip()
+    if decoded.startswith(("{", "[")):
+        return decoded
     if "://" not in decoded:
         raise SubscriptionError("подписка не содержит ссылок (ни открытым текстом, ни в base64)")
     return decoded
@@ -405,6 +456,101 @@ def _parse_trojan(link: str) -> Node:
 
 
 # ------------------------------------------------------------------ payloads
+_JSON_PROXY_PROTOCOLS = {
+    "vless", "vmess", "trojan", "hysteria", "hysteria2", "hy2",
+    "shadowsocks", "ss", "socks", "http", "wireguard", "awg",
+}
+
+
+def _outbound_endpoint(settings: Dict) -> Tuple[str, int]:
+    for key in ("vnext", "servers"):
+        entries = settings.get(key)
+        if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+            entry = entries[0]
+            try:
+                return str(entry.get("address") or ""), int(entry.get("port") or 0)
+            except (TypeError, ValueError):
+                return str(entry.get("address") or ""), 0
+    try:
+        return str(settings.get("address") or ""), int(settings.get("port") or 0)
+    except (TypeError, ValueError):
+        return str(settings.get("address") or ""), 0
+
+
+def _node_from_json_outbound(outbound: Dict, remark: str) -> Optional[Node]:
+    protocol = str(outbound.get("protocol") or "").casefold()
+    if protocol not in _JSON_PROXY_PROTOCOLS:
+        return None
+
+    settings = outbound.get("settings") if isinstance(outbound.get("settings"), dict) else {}
+    stream = outbound.get("streamSettings") if isinstance(outbound.get("streamSettings"), dict) else {}
+    address, port = _outbound_endpoint(settings)
+    reality = stream.get("realitySettings") if isinstance(stream.get("realitySettings"), dict) else {}
+    tls = stream.get("tlsSettings") if isinstance(stream.get("tlsSettings"), dict) else {}
+    ws = stream.get("wsSettings") if isinstance(stream.get("wsSettings"), dict) else {}
+    grpc = stream.get("grpcSettings") if isinstance(stream.get("grpcSettings"), dict) else {}
+    xhttp = stream.get("xhttpSettings") if isinstance(stream.get("xhttpSettings"), dict) else {}
+    tcp = stream.get("tcpSettings") if isinstance(stream.get("tcpSettings"), dict) else {}
+
+    flow = ""
+    vnext = settings.get("vnext")
+    if isinstance(vnext, list) and vnext and isinstance(vnext[0], dict):
+        users = vnext[0].get("users")
+        if isinstance(users, list) and users and isinstance(users[0], dict):
+            flow = str(users[0].get("flow") or "")
+
+    return Node(
+        scheme="hysteria" if protocol in ("hysteria2", "hy2") else "shadowsocks" if protocol == "ss" else protocol,
+        address=address,
+        port=port,
+        remark=remark or str(outbound.get("tag") or ""),
+        flow=flow,
+        network=str(stream.get("network") or "tcp"),
+        security=str(stream.get("security") or "none"),
+        sni=str(reality.get("serverName") or tls.get("serverName") or ""),
+        fingerprint=str(reality.get("fingerprint") or tls.get("fingerprint") or "chrome"),
+        public_key=str(reality.get("publicKey") or ""),
+        short_id=str(reality.get("shortId") or ""),
+        spider_x=str(reality.get("spiderX") or "/"),
+        path=str(ws.get("path") or stream.get("httpupgradeSettings", {}).get("path") or xhttp.get("path") or "/"),
+        host=str((ws.get("headers") or {}).get("Host") or stream.get("httpupgradeSettings", {}).get("host") or xhttp.get("host") or ""),
+        service_name=str(grpc.get("serviceName") or ""),
+        grpc_mode="multi" if grpc.get("multiMode") else "gun",
+        xhttp_mode=str(xhttp.get("mode") or "auto"),
+        header_type=str((tcp.get("header") or {}).get("type") or "none"),
+        alpn=list(tls.get("alpn") or []),
+        allow_insecure=bool(tls.get("allowInsecure")),
+        raw_outbound=outbound,
+    )
+
+
+def _parse_json_subscription(body: str) -> Optional[List[Node]]:
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+    items = [payload] if isinstance(payload, dict) else payload if isinstance(payload, list) else None
+    if items is None:
+        return None
+
+    nodes: List[Node] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        remark = str(item.get("remarks") or "")
+        outbounds = item.get("outbounds")
+        if not isinstance(outbounds, list):
+            continue
+        for outbound in outbounds:
+            if not isinstance(outbound, dict):
+                continue
+            node = _node_from_json_outbound(outbound, remark)
+            if node is not None:
+                nodes.append(node)
+    return nodes
+
+
 def parse_links(text: str) -> Tuple[List[Node], List[Tuple[str, str]]]:
     """Parse a subscription body.
 
@@ -412,6 +558,12 @@ def parse_links(text: str) -> Tuple[List[Node], List[Tuple[str, str]]]:
     tuples for links that could not be used.
     """
     body = decode(text)
+    json_nodes = _parse_json_subscription(body)
+    if json_nodes is not None:
+        if not json_nodes:
+            raise SubscriptionError("JSON-подписка не содержит поддерживаемых outbounds")
+        return sort_nodes(json_nodes), []
+
     nodes: List[Node] = []
     skipped: List[Tuple[str, str]] = []
 

@@ -117,7 +117,7 @@ def test_warp_and_user_agent_options():
     assert options.warp_enabled is True
     assert options.warp_host == "127.0.0.1"
     assert options.warp_port == 40000
-    assert options.resolved_user_agent == "incy"
+    assert options.resolved_user_agent == "INCY/1.0.0/Android"
 
     # A non-default endpoint also implies WARP without a separate boolean flag.
     custom = parser.parse_args(["up", "--warp-port", "40001", "--user-agent", "koalaclash"])
@@ -132,7 +132,7 @@ def test_warp_is_disabled_by_default_and_ua_is_happ():
     options = cli._fetch_options(args)
 
     assert options.warp_enabled is False
-    assert options.resolved_user_agent == "happ"
+    assert options.resolved_user_agent == "Happ/1.0.0 (Android)"
 
 
 def test_public_mode_requires_auth_and_listens_on_all_interfaces():
@@ -169,7 +169,7 @@ def test_warp_native_option_and_mode_conflict():
     assert options.native_enabled is True
     assert options.warp_enabled is False
     assert options.warp_interface == "warp"
-    assert options.resolved_user_agent == "incy"
+    assert options.resolved_user_agent == "INCY/1.0.0/Android"
 
     both = parser.parse_args(["up", "--warp", "--warp-native"])
     with pytest.raises(Xray2SocksError, match="только один"):
@@ -188,6 +188,18 @@ def test_require_warp_has_actionable_error(monkeypatch):
     monkeypatch.setattr(cli.runner, "port_open", lambda *args, **kwargs: False)
     with pytest.raises(ProcessError, match="Local proxy mode"):
         cli._require_warp(options)
+
+
+def test_random_hwid_is_generated_once_and_reused(tmp_path):
+    parser = cli.build_parser()
+    args = parser.parse_args(["up", "--hwid", "random"])
+
+    first = cli._fetch_options(args, tmp_path)
+    second = cli._fetch_options(args, tmp_path)
+
+    assert first.hwid == second.hwid
+    assert (tmp_path / "hwid").read_text(encoding="ascii").strip() == first.hwid
+    assert first.request_headers["x-device-os"] == "Android"
 
 
 def test_usage_never_prints_socks_password(capsys):

@@ -24,12 +24,15 @@ xray2socks up
 ### Прокси и конфиги
 
 - **Несколько источников одновременно**: URL-подписки, файлы со ссылками и отдельные `vless://` / `vmess://` / `trojan://`.
+- **Полные Xray JSON-конфиги**: массивы/объекты с `outbounds`, включая VLESS Reality/TLS и Hysteria; настройки сохраняются без переписывания.
 - **VLESS + Reality / TLS / XTLS-Vision**, **VMess**, **Trojan**; транспорты `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp`.
 - **Порт на каждый узел** — страна/сервер переключается простой сменой порта в приложении.
 - **Дедупликация**: одинаковые узлы из разных подписок не занимают лишние порты, но остаются доступны через фильтр каждого источника (`+N` у имени означает общий узел).
 - **Порт `auto`** — стратегия `leastLoad` или `random`, фоновая проверка узлов через Xray Observatory.
 - **WARP-first цепочка**: `--warp` направляет загрузку подписки и подключение к каждому узлу через SOCKS5 WARP, а уже затем через VLESS/VMess/Trojan.
 - **Account-free warp-native**: на Debian/Ubuntu `--warp-native` использует [distillium/warp-native](https://github.com/distillium/warp-native), WireGuard-интерфейс и его fail-closed kill-switch без Cloudflare-аккаунта.
+- **WireGuard bootstrap**: `warp --bootstrap` поднимает account-free WARP как локальный SOCKS5 на `127.0.0.1:40001`.
+- **Spoofed HWID**: `--hwid random` создаёт Incy/Happ-совместимый UUID и вымышленную легенду Android/Pixel 7 вместо реальной платформы.
 - **VDS-режим**: `--public` слушает `0.0.0.0`, требует авторизацию и печатает внешний адрес для клиентов.
 - **User-Agent подписки**: `happ` (по умолчанию), `incy`, `koalaclash` или `xray2socks`.
 - UDP-over-SOCKS5, авторизация логином/паролем, доступ из LAN и sniffing — опционально.
@@ -93,7 +96,7 @@ xray2socks down         # остановить
 Пример вывода:
 
 ```
-  ◆ xray2socks 0.3.0
+  ◆ xray2socks 0.3.1
     подписка → локальные SOCKS5-прокси
   ──────────────────────────────────────────────────────
 
@@ -211,6 +214,23 @@ sudo -E xray2socks up --warp-native \
 интерфейса трафик не уйдёт мимо WARP через обычный маршрут. Подписка скачивается через
 `curl --interface warp` с выбранным User-Agent. Поддерживаются только Debian/Ubuntu.
 
+### Вариант C: WireGuard bootstrap (Windows, без warp-cli)
+
+Если SOCKS5 Local proxy mode не пропускает маршрут к вашим серверам, поднимите account-free WireGuard
+через `wgcf` и Xray. Скачанный `wgcf` проверяется по SHA-256, а профиль и приватный ключ остаются
+в локальном каталоге данных и не попадают в репозиторий.
+
+```bash
+xray2socks warp --bootstrap
+# ✓ WireGuard WARP запущен · 127.0.0.1:40001
+
+xray2socks up --warp --warp-port 40001 --refresh
+```
+
+Для подписок Incy/Happ с HWID добавьте `--user-agent incy --hwid random`.
+Команда использует уже существующий `wgcf-profile.conf`; при его отсутствии регистрирует бесплатный аккаунт
+и создаёт новый. Повторный `warp --bootstrap` переиспользует запущенный endpoint.
+
 ### Вариант B: SOCKS5 WARP (Windows/Linux/macOS)
 
 Для режима `--warp` используется современный `streamSettings.sockopt.dialerProxy`:
@@ -258,6 +278,30 @@ xray2socks up --refresh --user-agent xray2socks
 ```
 
 Профиль применяется и к прямой загрузке, и к загрузке через `--warp`. На протокол VLESS/VMess/Trojan он не влияет.
+
+### HWID для Happ / Incy
+
+Некоторые панели включают привязку подписки к устройству (`x-hwid`). Для них есть `--hwid`:
+
+```bash
+# Создать новый случайный Incy-совместимый UUID и сохранить его для следующих запусков:
+xray2socks add https://sub.example.com/AbCdEf --warp --user-agent incy --hwid random
+
+# Или передать конкретный UUID:
+xray2socks up --user-agent incy --hwid 270DD26E-160D-4257-B8AC-654800E12F24
+```
+
+`random` не читает hardware data. Генерируется новый UUID v4 из случайных байтов по алгоритму Incy,
+а в заголовки подставляется вымышленная легенда **Android / Pixel 7**, а не реальная ОС или модель ПК.
+`x-hwid` и `X-Device-ID` отправляются вместе. ID хранится только в локальном `hwid` и повторно используется,
+чтобы не создавать новое устройство при каждом обновлении. Значение не печатается в CLI.
+
+> Если панель отвечает `x-hwid-max-devices-reached: true`, случайный ID не поможет: лимит уже исчерпан.
+> Нужен HWID уже зарегистрированного устройства или сброс списка устройств у провайдера. Это ограничение аккаунта,
+> а не проблема User-Agent или WARP.
+
+Полные Xray JSON-конфиги из Incy (`[ { remarks, outbounds, ... }, ... ]`) и base64-обёрнутый JSON
+поддерживаются наряду с обычными ссылками. Вспомогательные `freedom`/`blackhole` outbounds пропускаются.
 
 ## Публичный SOCKS5 на VDS (`0.0.0.0`)
 
@@ -323,6 +367,7 @@ xray2socks up --auto-port 9080 --port-base 9081
 | `up --refresh` | обновить все URL-подписки и перезапустить |
 | `warp` | проверить WARP SOCKS5 и показать его выходной IP |
 | `warp --native` | проверить account-free WireGuard WARP на Debian/Ubuntu |
+| `warp --bootstrap` | поднять account-free WireGuard SOCKS5 на `127.0.0.1:40001` |
 | `warp --install` | установить pinned distillium/warp-native 3.0 с проверкой SHA-256 |
 | `up --warp` | подписка и узлы через WARP → конечный прокси |
 | `up --warp-native` | подписка и узлы через WireGuard-интерфейс `warp` + kill-switch |

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from . import __version__, config, core, probe, runner, sources, subscription, ui, warp_native
+from . import __version__, config, core, probe, runner, sources, subscription, ui, warp_bootstrap, warp_native
 from .errors import ProcessError, SubscriptionError, Xray2SocksError
 
 PROGRAM = "xray2socks"
@@ -125,7 +125,27 @@ def _resolve_listen(args) -> str:
     return listen
 
 
-def _fetch_options(args) -> subscription.FetchOptions:
+def _resolve_hwid(args, home: Optional[Path]) -> str:
+    requested = (getattr(args, "hwid", "") or "").strip()
+    if requested.casefold() not in ("random", "auto"):
+        return requested
+    if home is None:
+        return subscription.generate_hwid()
+
+    path = Path(home) / "hwid"
+    try:
+        existing = path.read_text(encoding="ascii").strip()
+        if existing:
+            return existing
+    except OSError:
+        pass
+    generated = subscription.generate_hwid()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(generated + "\n", encoding="ascii")
+    return generated
+
+
+def _fetch_options(args, home: Optional[Path] = None) -> subscription.FetchOptions:
     warp_host = getattr(args, "warp_host", subscription.DEFAULT_WARP_HOST)
     warp_port = getattr(args, "warp_port", subscription.DEFAULT_WARP_PORT)
     warp_enabled = bool(getattr(args, "warp", False))
@@ -137,6 +157,7 @@ def _fetch_options(args) -> subscription.FetchOptions:
         warp_interface=getattr(args, "warp_interface", warp_native.DEFAULT_INTERFACE)
         if getattr(args, "warp_native", False)
         else "",
+        hwid=_resolve_hwid(args, home),
     )
     options.validate()
     return options
@@ -368,9 +389,11 @@ def cmd_add(args) -> int:
     if args.name and len(args.locations) > 1:
         raise SubscriptionError("--name можно использовать только при добавлении одного источника")
 
-    fetch_options = _fetch_options(args)
+    fetch_options = _fetch_options(args, home)
     _require_warp(fetch_options)
     ui.line("User-Agent", fetch_options.resolved_user_agent)
+    if fetch_options.hwid:
+        ui.line("HWID", "включён · значение скрыто")
 
     succeeded = 0
     for location in args.locations:
@@ -395,6 +418,13 @@ def cmd_add(args) -> int:
 def cmd_warp(args) -> int:
     ui.banner(__version__)
     ui.blank()
+
+    if args.bootstrap:
+        port = args.warp_port if args.warp_port != subscription.DEFAULT_WARP_PORT else warp_bootstrap.DEFAULT_BOOTSTRAP_PORT
+        state = warp_bootstrap.start_bootstrap(prepare_home(args), port=port)
+        ui.ok(f"WireGuard WARP запущен · 127.0.0.1:{port} · pid {state.pid}")
+        ui.hint(f"подписка и узлы: {PROGRAM} up --warp --warp-port {port}")
+        return 0
 
     if args.install:
         warp_native.install()
@@ -501,9 +531,11 @@ def cmd_up(args) -> int:
     ui.banner(__version__)
     ui.blank()
 
-    fetch_options = _fetch_options(args)
+    fetch_options = _fetch_options(args, home)
     _require_warp(fetch_options)
     ui.line("User-Agent", fetch_options.resolved_user_agent)
+    if fetch_options.hwid:
+        ui.line("HWID", "включён · значение скрыто")
 
     for source, created in _register_up_sources(args, home, fetch_options):
         action = "добавлен" if created else "уже есть"
@@ -918,6 +950,7 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--warp-port", type=int, default=subscription.DEFAULT_WARP_PORT, metavar="PORT", help="порт WARP SOCKS5")
     up.add_argument("--user-agent", choices=list(subscription.USER_AGENT_PROFILES), default=subscription.DEFAULT_USER_AGENT,
                     help="User-Agent загрузки подписки: happ, incy, koalaclash или xray2socks")
+    up.add_argument("--hwid", metavar="UUID|random", default="", help="x-hwid для Happ/Incy; random — создать и сохранить новый")
     up.add_argument("--refresh", action="store_true", help="перекачать все сохранённые подписки")
     up.add_argument("--no-test", action="store_true", help="не проверять выходной IP")
     up.add_argument("--no-geo", action="store_true", help="не запрашивать геоданные при проверке")
@@ -934,8 +967,10 @@ def build_parser() -> argparse.ArgumentParser:
     adding.add_argument("--warp-port", type=int, default=subscription.DEFAULT_WARP_PORT, metavar="PORT", help=argparse.SUPPRESS)
     adding.add_argument("--user-agent", choices=list(subscription.USER_AGENT_PROFILES), default=subscription.DEFAULT_USER_AGENT,
                         help="User-Agent: happ, incy, koalaclash или xray2socks")
+    adding.add_argument("--hwid", metavar="UUID|random", default="", help="x-hwid для Happ/Incy; random — создать и сохранить новый")
 
     warp = add("warp", [], "проверить WARP или установить account-free warp-native", cmd_warp)
+    warp.add_argument("--bootstrap", action="store_true", help="поднять account-free WireGuard SOCKS5 на 127.0.0.1:40001")
     warp.add_argument("--install", action="store_true", help="Debian/Ubuntu: установить distillium/warp-native (нужен root)")
     warp.add_argument("--warp-native", "--native", action="store_true", help="проверить выход через WireGuard-интерфейс warp")
     warp.add_argument("--warp-interface", default=warp_native.DEFAULT_INTERFACE, metavar="IFACE", help="имя WARP-интерфейса")

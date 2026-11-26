@@ -173,6 +173,7 @@ def http_request(
     auth: Tuple[Optional[str], Optional[str]] = (None, None),
     user_agent: str = USER_AGENT,
     destination_port: Optional[int] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     """Perform a GET through SOCKS5 and return status, lowercase headers, body."""
     connection = None
@@ -186,15 +187,18 @@ def http_request(
         else:
             connection = _SocksHTTPConnection((proxy_host, proxy_port), host, remote_port, timeout=timeout, auth=auth)
         host_header = host if remote_port in (80, 443) else f"{host}:{remote_port}"
+        request_headers = {
+            "Host": host_header,
+            "User-Agent": user_agent,
+            "Accept": "*/*",
+            "Connection": "close",
+        }
+        if extra_headers:
+            request_headers.update(extra_headers)
         connection.request(
             "GET",
             path or "/",
-            headers={
-                "Host": host_header,
-                "User-Agent": user_agent,
-                "Accept": "*/*",
-                "Connection": "close",
-            },
+            headers=request_headers,
         )
         response = connection.getresponse()
         headers = {key.lower(): value for key, value in response.headers.items()}

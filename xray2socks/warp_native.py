@@ -73,6 +73,7 @@ def fetch(
     user_agent: str,
     interface: str = DEFAULT_INTERFACE,
     timeout: float = 30.0,
+    headers: Optional[Dict[str, str]] = None,
 ) -> str:
     """Fetch text through the WARP interface, never through the default route."""
     _require_linux()
@@ -92,8 +93,10 @@ def fetch(
         interface,
         "--user-agent",
         user_agent,
-        url,
     ]
+    for key, value in (headers or {}).items():
+        command.extend(["--header", f"{key}: {value}"])
+    command.append(url)
     try:
         result = subprocess.run(command, capture_output=True, timeout=timeout + 5, check=False)
     except (OSError, subprocess.SubprocessError) as exc:

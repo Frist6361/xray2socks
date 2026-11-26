@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
+import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 #: Link schemes that Xray-core understands and this tool can convert.
 SUPPORTED_SCHEMES = ("vless", "vmess", "trojan")
@@ -68,6 +70,7 @@ class Node:
     allow_insecure: bool = False
 
     raw: str = field(default="", repr=False)
+    raw_outbound: Optional[Dict[str, Any]] = field(default=None, repr=False)
 
     # Коллекция источников: не участвует в outbound или дедупликации.
     origin: str = ""
@@ -134,6 +137,10 @@ class Node:
 
     def identity(self) -> tuple:
         """Everything that changes the actual outbound, excluding its name/source."""
+        if self.raw_outbound is not None:
+            normalized = copy.deepcopy(self.raw_outbound)
+            normalized.pop("tag", None)
+            return ("raw-outbound", json.dumps(normalized, sort_keys=True, ensure_ascii=False))
         return (
             self.scheme,
             self.address,
@@ -168,6 +175,10 @@ class Node:
     # -------------------------------------------------------------- outbound
     def outbound(self, tag: str) -> Dict[str, Any]:
         """Build a complete Xray outbound for this node."""
+        if self.raw_outbound is not None:
+            outbound = copy.deepcopy(self.raw_outbound)
+            outbound["tag"] = tag
+            return outbound
         return _clean(
             {
                 "tag": tag,

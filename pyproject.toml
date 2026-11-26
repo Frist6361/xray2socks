@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xray2socks"
-version = "0.3.0"
+version = "0.3.1"
 description = "Несколько подписок Xray/V2Ray и отдельных конфигов → локальные SOCKS5-прокси одной командой"
 readme = "README.md"
 requires-python = ">=3.9"

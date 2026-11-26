@@ -249,3 +249,65 @@ def test_vless_xhttp_mode_is_not_grpc_mode():
 
 def test_fetch_accepts_individual_link():
     assert subscription.fetch(VLESS_REALITY) == VLESS_REALITY
+
+
+def test_json_full_xray_subscription_preserves_raw_outbounds():
+    reality_outbound = {
+        "tag": "original-tag",
+        "protocol": "vless",
+        "settings": {
+            "vnext": [{
+                "address": "203.0.113.10",
+                "port": 443,
+                "users": [{"id": UUID, "encryption": "none", "flow": "xtls-rprx-vision"}],
+            }]
+        },
+        "streamSettings": {
+            "network": "tcp",
+            "security": "reality",
+            "realitySettings": {
+                "serverName": "cdn.example.com",
+                "fingerprint": "firefox",
+                "publicKey": PUBLIC_KEY,
+                "shortId": "ab12cd34",
+                "spiderX": "/",
+            },
+        },
+    }
+    hysteria_outbound = {
+        "protocol": "hysteria",
+        "settings": {"servers": [{"address": "203.0.113.20", "port": 443}]},
+        "streamSettings": {"security": "tls", "tlsSettings": {"serverName": "hy2.example.com"}},
+    }
+    payload = [
+        {"remarks": "Reality node", "outbounds": [reality_outbound, {"protocol": "freedom", "settings": {}}]},
+        {"remarks": "Hysteria node", "outbounds": [hysteria_outbound, {"protocol": "blackhole", "settings": {}}]},
+    ]
+
+    nodes, skipped = subscription.parse_links(json.dumps(payload))
+    assert skipped == []
+    assert len(nodes) == 2
+    assert nodes[0].label == "Reality node"
+    assert nodes[0].server == "203.0.113.10:443"
+    assert nodes[0].security == "reality"
+    assert nodes[1].scheme == "hysteria"
+
+    outbound = nodes[0].outbound("node-1")
+    assert outbound["tag"] == "node-1"
+    assert outbound["streamSettings"]["realitySettings"]["publicKey"] == PUBLIC_KEY
+    assert outbound["streamSettings"]["realitySettings"]["shortId"] == "ab12cd34"
+    assert outbound["settings"]["vnext"][0]["users"][0]["flow"] == "xtls-rprx-vision"
+
+
+def test_base64_json_subscription():
+    payload = [{"remarks": "JSON", "outbounds": [{
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": "203.0.113.30", "port": 443, "users": [{"id": UUID}]}]},
+        "streamSettings": {"security": "tls", "tlsSettings": {"serverName": "cdn.example.com"}},
+    }]}]
+    encoded = base64.b64encode(json.dumps(payload).encode()).decode()
+
+    nodes, _ = subscription.parse_links(encoded)
+    assert len(nodes) == 1
+    assert nodes[0].address == "203.0.113.30"
+    assert nodes[0].raw_outbound is not None
